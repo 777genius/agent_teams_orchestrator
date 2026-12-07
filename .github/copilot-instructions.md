@@ -1,0 +1,7 @@
+# Copilot instructions
+
+Read and follow the repository root `AGENTS.md` and [organization Engineering Quality Standard](https://github.com/agent-teams-ai/.github/blob/main/docs/engineering-quality-standard.md) before planning, implementing, or reviewing changes.
+
+For new or materially changed finite external-command launches in maintained JavaScript/TypeScript code, follow the central [node-or-bun process execution rule](https://github.com/agent-teams-ai/.github/blob/main/docs/development-tools.md#node-or-bun-process-execution). Use the library only when the repository's pinned/runtime-supported Bun version is within its current published support matrix. This repository pins Bun `1.3.11` and declares Bun `>=1.3.11`; the current `node-or-bun` release requires Bun `>=1.4.3`. Do not add the dependency, raise the Bun baseline, change runtime pins, or migrate existing `Bun.spawn` paths until compatibility is qualified. Record the exact compatibility exception for new finite-command work and keep any interim mechanism narrow and consumer-owned.
+
+Do not use this finite-command library as a replacement for long-lived agent/provider sessions, interactive stdin, PTY, live streaming, terminal UI, supervision, detached descendants/process-tree custody, or OS-specific lifecycle. Preserve the existing Bun/Host/provider owners and contracts. Changes limited to output parsing/handling do not require migrating an unchanged launcher; do not migrate unrelated code.
