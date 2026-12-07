@@ -2,6 +2,18 @@
 
 This file provides guidance to Codex (Codex.ai/code) when working with code in this repository.
 
+## Organization standards
+
+Before planning, implementing, or reviewing changes, read and follow the [organization Engineering Quality Standard](https://github.com/agent-teams-ai/.github/blob/main/docs/engineering-quality-standard.md).
+
+For new or materially changed finite external-command launches in maintained JavaScript/TypeScript code, follow the [central node-or-bun process execution rule](https://github.com/agent-teams-ai/.github/blob/main/docs/development-tools.md#node-or-bun-process-execution):
+
+- Use `node-or-bun` directly or an existing qualified runner that delegates the actual finite-command launch to it, only when this repository's pinned/runtime-supported Bun version is within the package's current published support matrix.
+- Select the Node/Bun adapter explicitly at the existing composition boundary; never autodetect. A qualified runner preserves bounded stdout/stderr, timeout/cancellation and direct-child cleanup semantics, has real-process consumer tests on the target runtime, and does not reimplement the library's mechanisms.
+- This repository pins Bun `1.3.11` and declares Bun `>=1.3.11`; at this writing, `node-or-bun` 0.2.6 requires Bun `>=1.4.3`. Re-check both manifests on each task. Until the supported matrices overlap, do not add the dependency, raise the Bun baseline, alter runtime pins, or migrate existing `Bun.spawn` paths just to satisfy the standard. Record the exact compatibility exception for any new finite-command work and keep any interim mechanism narrow and consumer-owned; do not create another shared generic runner.
+- `node-or-bun` does not replace long-lived agent/provider sessions, interactive stdin, PTY, live streaming, terminal UI, supervision, detached descendants/process-tree custody, or OS-specific lifecycle. Preserve the existing Bun/Host/provider owners and their contracts; record the exact gap and owner for any exception.
+- Changes limited to output parsing/handling do not require migrating an unchanged launcher. Do not migrate unrelated code; develop reusable supported gaps upstream.
+
 ## Common commands
 
 ```bash
