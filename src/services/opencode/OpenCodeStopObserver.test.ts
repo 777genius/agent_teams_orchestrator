@@ -83,9 +83,10 @@ describe('OpenCodeStopObserver', () => {
       observer.arm()
       await new Promise(resolve => setTimeout(resolve, 0))
       const pending = observer.waitForIdle(500)
-      const assertion = expect(pending).rejects.toBe(reason)
+      // Bun 1.3.11 may wait synchronously inside the promise matcher.
+      // Deliver cancellation while the delay is pending, before asserting it.
       controller.abort(reason)
-      await assertion
+      await expect(pending).rejects.toBe(reason)
     } finally {
       await observer.dispose()
     }

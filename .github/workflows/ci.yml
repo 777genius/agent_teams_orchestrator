@@ -668,7 +668,13 @@ jobs:
           if [[ "$CANDIDATE_PLATFORM" == win32-* ]]; then shipped_bun="$extracted/runtime/bun/bun.exe"; fi
           support_archive="$(bun --no-install -e 'console.log(JSON.parse(await Bun.file(process.argv[1]).text()).archive.file)' "$extracted/opencode-v2-delivery.json")"
           mkdir -p "$extracted/support"
-          unzip -q "$extracted/$support_archive" -d "$extracted/support"
+          if [[ "$CANDIDATE_PLATFORM" == win32-* ]]; then
+            SUPPORT_ZIP_WIN="$(cygpath -w "$extracted/$support_archive")" \
+              SUPPORT_DEST_WIN="$(cygpath -w "$extracted/support")" \
+              pwsh -NoProfile -NonInteractive -Command '$ErrorActionPreference = "Stop"; Expand-Archive -LiteralPath $env:SUPPORT_ZIP_WIN -DestinationPath $env:SUPPORT_DEST_WIN'
+          else
+            unzip -q "$extracted/$support_archive" -d "$extracted/support"
+          fi
           "$shipped_bun" --no-install --no-env-file scripts/opencode-v2/packaged-server-smoke.ts "$extracted/runtime" "$extracted/support" "packaged-server-smoke-$CANDIDATE_PLATFORM.json"
           if [[ "$CANDIDATE_PLATFORM" == win32-* ]]; then
             "$shipped_bun" --no-install --no-env-file scripts/opencode-v2/packaged-pty-smoke.ts "$extracted/runtime" "$extracted/support" "packaged-pty-smoke-$CANDIDATE_PLATFORM.json" "$CANDIDATE_PLATFORM"
