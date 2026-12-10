@@ -1,4 +1,5 @@
 import { parseOpenCodeV2GroupDelivery } from './OpenCodeV2GroupChat.js'
+import { listenOnPosixRunControl } from './OpenCodeV2RunControlListener.js'
 import { openCodeBunVersion } from '../../../constants/openCodeBunVersion.js'
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { constants } from 'node:fs'
@@ -300,7 +301,7 @@ async function openSocketDirectory(directory: string, uid: number, port?: number
       const native = dlopen('/usr/lib/libSystem.B.dylib', {
         pthread_fchdir_np: { args: [FFIType.i32], returns: FFIType.i32 },
       })
-      // XNU gives this thread a retained vnode cwd. Bun bind/connect are
+      // XNU gives this thread a retained vnode cwd. Native bind/Bun connect are
       // synchronous here; no await or caller code runs before clearing it.
       const within = <T>(operation: () => T): T => {
         executionAssert(native.symbols.pthread_fchdir_np(fd.fd) === 0, 'run_control_changed')
@@ -309,12 +310,14 @@ async function openSocketDirectory(directory: string, uid: number, port?: number
       }
       return { fd: { close: async () => { try { await fd.close() } finally { native.close() } } }, assertCurrent,
         connect: () => within(() => createConnection('control.sock')),
-        listen: (server: ReturnType<typeof createServer>, ready: () => void) => within(() => server.listen('control.sock', ready)) }
+        listen: (server: ReturnType<typeof createServer>, ready: () => void) =>
+          listenOnPosixRunControl({ platform: 'darwin', socketPath: 'control.sock', server, ready, within }) }
     }
     const socketPath = `/proc/self/fd/${fd.fd}/control.sock`
     executionAssert(Buffer.byteLength(socketPath) <= 103, 'run_socket_path_too_long')
     return { fd, assertCurrent, connect: () => createConnection(socketPath),
-      listen: (server: ReturnType<typeof createServer>, ready: () => void) => server.listen(socketPath, ready) }
+      listen: (server: ReturnType<typeof createServer>, ready: () => void) =>
+        listenOnPosixRunControl({ platform: 'linux', socketPath, server, ready }) }
   } catch (error) { await fd.close(); throw error }
 }
 async function readPrivate(file: string, uid: number): Promise<Buffer> {
@@ -828,7 +831,15 @@ export async function serveOpenCodeV2RunControl(directory: string, binding: RunB
   }
   const close = () => closing ??= closeOnce()
   try {
-    await new Promise<void>((resolve, reject) => { server.once('error', reject); socketDirectory.listen(server, () => { server.off('error', reject); resolve() }) })
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject)
+      let markReady!: () => void
+      const ready = new Promise<void>(complete => { markReady = complete })
+      // Readiness alone cannot hide a later bind-scope restore or FFI cleanup
+      // failure. Join the invocation as well as the listener's ready event.
+      Promise.all([ready, Promise.resolve().then(() => socketDirectory.listen(server, markReady))])
+        .then(() => { server.off('error', reject); resolve() }, reject)
+    })
     if (WINDOWS) {
       const address = server.address()
       executionAssert(address !== null && typeof address === 'object' && address.address === '127.0.0.1', 'run_control_foreign')

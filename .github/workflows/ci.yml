@@ -511,7 +511,8 @@ jobs:
         run: |
           bun build scripts/opencode-selected-authority-conformance.ts --target=bun --packages=bundle --define 'process.env.USER_TYPE="external"' --outfile=selected-authority-harness.js
           if ($LASTEXITCODE -ne 0) { throw 'Selected authority harness build failed' }
-          docker run --rm --network none --read-only --tmpfs /tmp:rw,exec,size=512m --memory 1g --cpus 1 -v "${env:GITHUB_WORKSPACE}/selected-authority-harness.js:/harness.js:ro" -v "${env:AUTHORITY_BINARY}:/opencode:ro" oven/bun@sha256:0733e50325078969732ebe3b15ce4c4be5082f18c4ac1a0f0ca4839c2e4e42a7 bun /harness.js /opencode $env:PINNED_VERSION $env:AUTHORITY_BINARY_SHA256 > conformance-selected-authority.json
+          # Immutable oven/bun 1.4.2 image; keep the container aligned with the harness builder.
+          docker run --rm --network none --read-only --tmpfs /tmp:rw,exec,size=512m --memory 1g --cpus 1 -v "${env:GITHUB_WORKSPACE}/selected-authority-harness.js:/harness.js:ro" -v "${env:AUTHORITY_BINARY}:/opencode:ro" oven/bun@sha256:9114c058aeae42162ee16dd5084b95fe9473970bb6bcb5b232ab1630f0546895 bun /harness.js /opencode $env:PINNED_VERSION $env:AUTHORITY_BINARY_SHA256 > conformance-selected-authority.json
           if ($LASTEXITCODE -ne 0) { throw 'Full selected authority conformance failed' }
       - name: Upload conformance evidence
         if: always()

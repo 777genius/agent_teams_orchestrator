@@ -7,6 +7,9 @@ on:
       - 'src/services/opencode/ensureOpenCodeDirectory*'
       - 'src/services/opencode/OpenCodePrivateMcp*'
       - 'src/services/opencode/OpenCodeProfileManager.ts'
+      - 'src/services/opencode/bridge/OpenCodeV2RunControl*'
+      - 'src/constants/openCodeBunVersion.ts'
+      - 'scripts/runtime-bun-pins.json'
       - '.github/workflows/opencode-directories.yml'
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
@@ -14,6 +17,9 @@ on:
       - 'src/services/opencode/ensureOpenCodeDirectory*'
       - 'src/services/opencode/OpenCodePrivateMcp*'
       - 'src/services/opencode/OpenCodeProfileManager.ts'
+      - 'src/services/opencode/bridge/OpenCodeV2RunControl*'
+      - 'src/constants/openCodeBunVersion.ts'
+      - 'scripts/runtime-bun-pins.json'
       - '.github/workflows/opencode-directories.yml'
 
 permissions:
@@ -50,3 +56,11 @@ jobs:
       - name: Test foreign ownership refusal in isolated root-owned temporary fixture
         if: runner.os == 'Linux'
         run: sudo env TMPDIR=/tmp "$(command -v bun)" test src/services/opencode/OpenCodePrivateMcpConfig.test.ts --test-name-pattern 'rejects a foreign-owned existing file'
+      - name: Set up the Darwin delivery interpreter
+        if: runner.os == 'macOS'
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - name: Test Darwin run-control directory and pathname preservation
+        if: runner.os == 'macOS'
+        run: bun test --timeout 30000 src/services/opencode/bridge/OpenCodeV2RunControl.test.ts --test-name-pattern 'Darwin (retained long directory|listener close preserves)'
