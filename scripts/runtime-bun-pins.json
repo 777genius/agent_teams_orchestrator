@@ -1,9 +1,9 @@
 {
-  "version": "1.3.11",
+  "version": "1.4.2",
   "assets": {
     "linux-x64": {
       "file": "bun-linux-x64-baseline.zip",
-      "sha256": "abe346f63414547cdf6b35b7a649a490c728b93d006226156923918a84c0e59b",
+      "sha256": "c678040f14fe0440eb839d37cbd0ce4c051a32da72806ac97de6a6aab6bf728f",
       "entry": "bun-linux-x64-baseline/bun"
     },
     "darwin-arm64": {

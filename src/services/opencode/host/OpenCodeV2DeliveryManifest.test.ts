@@ -11,7 +11,7 @@ import { openCodeV2QualifiedVersions, openCodeV2LaunchRefusal } from '../compati
 
 const sha = (value: string | Buffer) => createHash('sha256').update(value).digest('hex')
 const names = ['opencode-v2-graphs.json', 'opencodeV2ExecutionServer.js', 'opencodeV2RunOwner.js', 'opencodeV2Server.js']
-function manifest(platform = 'linux', arch = 'x64', engines: readonly string[] = ['2.0.0', '2.0.32', '2.1.4']): OpenCodeV2DeliveryManifest {
+function manifest(platform = 'linux', arch = 'x64', engines: readonly string[] = ['2.1.4']): OpenCodeV2DeliveryManifest {
   return { schemaVersion: 1, runtimeVersion: '0.0.999', sourceCommit: 'a'.repeat(40), bridgeProtocol: 1, platform, arch,
     requiredBunVersion: openCodeBunVersion(platform), engineVersions: engines,
     files: names.map(name => ({ path: `local-cli/${name}`, bytes: 4, sha256: sha('TEST'), executable: false })) }
@@ -26,8 +26,8 @@ function descriptor(value: OpenCodeV2DeliveryManifest, raw = canonicalOpenCodeV2
 
 test('published descriptor requires the exact qualified engine set and existing platform Bun pin', () => {
   const valid = descriptor(manifest())
-  expect(validateOpenCodeV2DeliveryDescriptor(valid).engineVersions).toEqual(['2.0.0', '2.0.32', '2.1.4'])
-  for (const change of [{ engineVersions: ['2.1.4'] }, { bridgeProtocol: 2 }, { sourceCommit: 'TEST' },
+  expect(validateOpenCodeV2DeliveryDescriptor(valid).engineVersions).toEqual(['2.1.4'])
+  for (const change of [{ engineVersions: ['2.0.0', '2.0.32', '2.1.4'] }, { bridgeProtocol: 2 }, { sourceCommit: 'TEST' },
     { archive: { ...valid.archive, bytes: 1024 ** 3 + 1 } }, { manifest: { ...valid.manifest, files: 65_537 } }])
     expect(() => validateOpenCodeV2DeliveryDescriptor({ ...valid, ...change })).toThrow('opencode_v2_support_contract_invalid')
   expect(() => validateOpenCodeV2DeliveryDescriptor({ ...valid, platform: 'win32', requiredBunVersion: '1.3.11' })).toThrow()

@@ -9,6 +9,7 @@ import { discoverOpenCodeV2Run, awaitOpenCodeV2RunMemberReadiness, isTransientOp
 import { boundOpenCodeRead } from '../transport/OpenCodeBoundedFetch.js'
 import { openCodeV2LaunchRefusal } from '../compatibility/OpenCodeV2Registry.js'
 import type { RunControlRecord, RunUnixControlRecord } from './OpenCodeV2RunTypes.js'
+import { listenOnPosixRunControl } from './OpenCodeV2RunControlListener.js'
 
 function requireUnixControl(record: RunControlRecord | null): asserts record is RunUnixControlRecord {
   if (!record || !('socketPath' in record)) throw new Error('TEST_unix_control_required')
@@ -18,6 +19,107 @@ const peer = fileURLToPath(new URL('./fixtures/OpenCodeV2RunControlPeer.ts', imp
 const qualifiedPeerTest = openCodeV2LaunchRefusal('2.1.4') === null ? test : test.skip
 const binding = { teamId: 'TEST-team', runId: 'TEST-run', controllerInstanceId: 'controller', ownerId: 'owner' }
 const execute = promisify(execFile)
+describe('POSIX run-control listener FD ownership (mock binding)', () => {
+  function fixture(platform: 'linux' | 'darwin' = 'linux') {
+    const calls: string[] = [], addresses: { bytes: Buffer; length: number }[] = []
+    const state = { socket: 43, bind: 0, cloexec: 0, close: 0, listening: false }
+    let onListen: (ready: () => void) => void = () => { state.listening = true }
+    const native = {
+      socket: (domain: number, type: number, protocol: number) => {
+        calls.push(`socket:${domain}:${type}:${protocol}`); return state.socket
+      },
+      setCloseOnExec: (fd: number) => { calls.push(`cloexec:${fd}`); return state.cloexec },
+      bind: (fd: number, address: Buffer, length: number) => {
+        calls.push(`bind:${fd}`); addresses.push({ bytes: Buffer.from(address), length }); return state.bind
+      },
+      close: (fd: number) => { calls.push(`close:${fd}`); return state.close },
+      dispose: () => { calls.push('dispose') },
+    }
+    const server = {
+      get listening() { return state.listening },
+      listen: (options: { fd: number; exclusive: true }, ready: () => void) => {
+        expect(options).toEqual({ fd: 43, exclusive: true }); calls.push('listen'); onListen(ready)
+      },
+    }
+    const socketPath = platform === 'darwin' ? 'control.sock' : '/proc/self/fd/42/control.sock'
+    const run = (within?: (operation: () => void) => void, afterLoad?: () => void) => listenOnPosixRunControl({
+      platform, socketPath, server, ready: () => { calls.push('ready') }, within,
+    }, async () => { calls.push('load'); afterLoad?.(); return native })
+    return { calls, addresses, state, socketPath, run, listen: (operation: typeof onListen) => { onListen = operation } }
+  }
+  test('accepted FD transfers before the readiness callback and is never closed by the binder', async () => {
+    const f = fixture()
+    let ready: (() => void) | undefined
+    f.listen(callback => { f.state.listening = true; ready = callback })
+    await f.run()
+    expect(f.calls).toEqual(['load', 'socket:1:524289:0', 'bind:43', 'listen', 'dispose'])
+    const bound = f.addresses[0]!
+    expect(bound.bytes.length).toBe(110)
+    expect(bound.bytes.readUInt16LE(0)).toBe(1)
+    expect(bound.bytes.subarray(2, bound.length - 1).toString()).toBe(f.socketPath)
+    expect(bound.bytes[bound.length - 1]).toBe(0)
+    ready?.()
+    expect(f.calls.at(-1)).toBe('ready')
+  })
+  test('Darwin binds and hands off inside the retained-vnode scope with its native sockaddr layout', async () => {
+    const f = fixture('darwin')
+    await f.run(operation => { f.calls.push('enter'); try { operation() } finally { f.calls.push('leave') } })
+    expect(f.calls).toEqual(['load', 'socket:1:1:0', 'cloexec:43', 'enter', 'bind:43', 'listen', 'leave', 'dispose'])
+    const bound = f.addresses[0]!
+    expect(bound.bytes.length).toBe(106)
+    expect(bound.bytes[0]).toBe(15)
+    expect(bound.bytes[1]).toBe(1)
+    expect(bound.length).toBe(15)
+    expect(bound.bytes.subarray(2, 14).toString()).toBe('control.sock')
+    expect(bound.bytes[14]).toBe(0)
+  })
+  test.each(['socket', 'bind', 'cloexec'] as const)('%s failure closes only an acquired untransferred FD', async phase => {
+    const f = fixture(phase === 'cloexec' ? 'darwin' : 'linux')
+    f.state[phase] = -1
+    await expect(f.run()).rejects.toThrow('run_control_listen_unknown')
+    expect(f.calls.filter(call => call.startsWith('close:'))).toEqual(phase === 'socket' ? [] : ['close:43'])
+    expect(f.calls).not.toContain('listen')
+    expect(f.calls.at(-1)).toBe('dispose')
+  })
+  test('refused native adoption closes the retained FD and cannot signal readiness', async () => {
+    const f = fixture()
+    f.listen(() => {})
+    await expect(f.run()).rejects.toThrow('run_control_listen_unknown')
+    expect(f.calls.slice(-2)).toEqual(['close:43', 'dispose'])
+    expect(f.calls).not.toContain('ready')
+  })
+  test.each([false, true])('a listen throw preserves the original error and respects adoption=%s', async adopted => {
+    const f = fixture(), error = new Error('TEST_listen_failure')
+    f.listen(() => { f.state.listening = adopted; throw error })
+    await expect(f.run()).rejects.toBe(error)
+    expect(f.calls.filter(call => call.startsWith('close:'))).toEqual(adopted ? [] : ['close:43'])
+    expect(f.calls.at(-1)).toBe('dispose')
+  })
+  test('an already-listening server is foreign and never acquires another FD', async () => {
+    const f = fixture(); f.state.listening = true
+    await expect(f.run()).rejects.toThrow('run_control_foreign')
+    expect(f.calls).toEqual([])
+  })
+  test('a listener acquired during native loading is foreign and cannot take ownership of a new FD', async () => {
+    const f = fixture()
+    await expect(f.run(undefined, () => { f.state.listening = true })).rejects.toThrow('run_control_foreign')
+    expect(f.calls).toEqual(['load', 'dispose'])
+  })
+  test('an early ready callback cannot hide a retained-vnode restore failure or reclaim its adopted FD', async () => {
+    const f = fixture('darwin'), error = new Error('TEST_cwd_restore_failed')
+    f.listen(ready => { f.state.listening = true; ready() })
+    await expect(f.run(operation => { operation(); throw error })).rejects.toBe(error)
+    expect(f.calls).toContain('ready')
+    expect(f.calls.filter(call => call.startsWith('close:'))).toEqual([])
+    expect(f.calls.at(-1)).toBe('dispose')
+  })
+  test('failed native close remains cleanup_unknown without retry or success', async () => {
+    const f = fixture(); f.state.bind = -1; f.state.close = -1
+    await expect(f.run()).rejects.toThrow('run_control_cleanup_unknown')
+    expect(f.calls.slice(-2)).toEqual(['close:43', 'dispose'])
+    expect(f.calls.filter(call => call === 'close:43')).toHaveLength(1)
+  })
+})
 test('readiness retries only proven read transport failures and preserves fatal custody errors', () => {
   for (const message of ['run_control_timeout', 'run_control_disconnected',
     'run_control_timeout:read:995', 'run_control_disconnected:read:109']) {
@@ -68,6 +170,15 @@ async function stopTestChild(child: ChildProcess): Promise<void> {
   child.kill('SIGTERM'); await boundOpenCodeRead(exited, 3000)
 }
 
+/** Serialized into the fresh Darwin CLI fixtures, before their source import. */
+function darwinControlTimings(scenario: 'status' | 'close') {
+  const started = performance.now()
+  return (phase: 'before-import' | 'after-import' | 'after-discovery' | 'after-status' | 'after-listen' | 'after-close') => {
+    process.stderr.write(JSON.stringify({ event: 'TEST_darwin_run_control_phase', scenario, phase,
+      elapsedMs: Math.round(performance.now() - started) }) + '\n')
+  }
+}
+
 /** Serialized after Bun transpilation; the complete kernel peer remains typechecked here. */
 function socketEndpointPeer(fs: typeof import('node:fs'), net: typeof import('node:net')): void {
   const directory = process.argv[1]
@@ -91,7 +202,7 @@ describe('private run control with separate synthetic CLI processes', () => {
     const parent = await realpath(await mkdtemp(path.join(os.tmpdir(), 'TEST-darwin-control-')))
     const root = path.join(parent, 'durable-owner-directory-'.repeat(7))
     await mkdir(root, { mode: 0o700 })
-    const directory = await reserveRunControlDirectory(root, binding, 'a'.repeat(64)), cwd = process.cwd(), deadline = Date.now() + 20_000
+    const directory = await reserveRunControlDirectory(root, binding, 'a'.repeat(64)), cwd = process.cwd(), deadline = Date.now() + 30_000
     const control = await serveOpenCodeV2RunControl(directory, binding, deadline, 'a'.repeat(64),
       async () => ({ kind: 'status', state: 'starting', members: [], deadline }))
     requireUnixControl(control.record)
@@ -101,10 +212,20 @@ describe('private run control with separate synthetic CLI processes', () => {
       expect(control.record.process.startTicks).toMatch(/^\d+:[1-9]\d*$/)
       expect(await requestOpenCodeV2Run(control.record, { operation: 'status' }, 5000)).toEqual({ kind: 'status', state: 'starting', members: [], deadline })
       const module = fileURLToPath(new URL('./OpenCodeV2RunControl.ts', import.meta.url))
-      const freshCLI = await execute(process.execPath, ['-e', `import {discoverOpenCodeV2Run,requestOpenCodeV2Run} from ${JSON.stringify(module)};
+      // Like the neighboring source CLI fixtures, the outer 20s includes cold
+      // import and identity reads. The status protocol/read deadline stays 5s;
+      // it is not an absolute watchdog around those preparation steps.
+      const freshCLI = await execute(process.execPath, ['-e', `const mark=(${darwinControlTimings.toString()})('status');
+        mark('before-import');
+        const {discoverOpenCodeV2Run,requestOpenCodeV2Run}=await import(${JSON.stringify(module)});
+        mark('after-import');
         const record=await discoverOpenCodeV2Run(${JSON.stringify(root)},'TEST-team','TEST-run');
+        mark('after-discovery');
         if(!record) throw Error('TEST_missing_original');
-        console.log(JSON.stringify({pid:process.pid,result:await requestOpenCodeV2Run(record,{operation:'status'},5000)}));`], { cwd: parent, timeout: 10_000 })
+        const result=await requestOpenCodeV2Run(record,{operation:'status'},5000);
+        mark('after-status');
+        console.log(JSON.stringify({pid:process.pid,result}));`], { cwd: parent, timeout: 20_000 })
+      process.stderr.write(freshCLI.stderr)
       const fresh = JSON.parse(freshCLI.stdout)
       expect(fresh.result).toEqual({ kind: 'status', state: 'starting', members: [], deadline })
       await expect(readRunProcessIdentity(fresh.pid)).rejects.toMatchObject({ code: 'ESRCH' })
@@ -120,13 +241,19 @@ describe('private run control with separate synthetic CLI processes', () => {
     const module = fileURLToPath(new URL('./OpenCodeV2RunControl.ts', import.meta.url))
     try {
       await writeFile(path.join(root, 'control.sock'), 'TEST foreign sentinel', { mode: 0o600 })
-      const result = await execute(process.execPath, ['-e', `import {reserveRunControlDirectory,serveOpenCodeV2RunControl} from ${JSON.stringify(module)};
+      const result = await execute(process.execPath, ['-e', `const mark=(${darwinControlTimings.toString()})('close');
+        mark('before-import');
+        const {reserveRunControlDirectory,serveOpenCodeV2RunControl}=await import(${JSON.stringify(module)});
+        mark('after-import');
         import {readFile,lstat} from 'node:fs/promises';
         const binding=${JSON.stringify(binding)}, directory=await reserveRunControlDirectory(process.cwd(),binding,'a'.repeat(64));
         const control=await serveOpenCodeV2RunControl(directory,binding,Date.now()+5000,'a'.repeat(64),async()=>{throw Error('TEST_no_operation')});
+        mark('after-listen');
         await control.close();
+        mark('after-close');
         console.log(JSON.stringify({sentinel:await readFile('control.sock','utf8'),socketGone:await lstat(control.record.socketPath).then(()=>false,e=>e.code==='ENOENT')}));`],
-        { cwd: root, timeout: 10_000 })
+        { cwd: root, timeout: 20_000 })
+      process.stderr.write(result.stderr)
       expect(JSON.parse(result.stdout)).toEqual({ sentinel: 'TEST foreign sentinel', socketGone: true })
     } finally { await rm(root, { recursive: true, force: true }) }
   })

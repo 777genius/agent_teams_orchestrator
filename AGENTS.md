@@ -10,9 +10,11 @@ For new or materially changed finite external-command launches in maintained Jav
 
 - Use `node-or-bun` directly or an existing qualified runner that delegates the actual finite-command launch to it, only when this repository's pinned/runtime-supported Bun version is within the package's current published support matrix.
 - Select the Node/Bun adapter explicitly at the existing composition boundary; never autodetect. A qualified runner preserves bounded stdout/stderr, timeout/cancellation and direct-child cleanup semantics, has real-process consumer tests on the target runtime, and does not reimplement the library's mechanisms.
-- This repository pins Bun `1.3.11` and declares Bun `>=1.3.11`; at this writing, `node-or-bun` 0.2.6 requires Bun `>=1.4.3`. Re-check both manifests on each task. Until the supported matrices overlap, do not add the dependency, raise the Bun baseline, alter runtime pins, or migrate existing `Bun.spawn` paths just to satisfy the standard. Record the exact compatibility exception for any new finite-command work and keep any interim mechanism narrow and consumer-owned; do not create another shared generic runner.
+- This repository pins Bun `1.4.2` and declares Bun `>=1.4.2`; at this writing, `node-or-bun` 0.3.0 requires Bun `>=1.4.3`. Re-check both manifests on each task. Until the supported matrices overlap, do not add the dependency, raise the Bun baseline, alter runtime pins, or migrate existing `Bun.spawn` paths just to satisfy the standard. Record the exact compatibility exception for any new finite-command work and keep any interim mechanism narrow and consumer-owned; do not create another shared generic runner.
 - `node-or-bun` does not replace long-lived agent/provider sessions, interactive stdin, PTY, live streaming, terminal UI, supervision, detached descendants/process-tree custody, or OS-specific lifecycle. Preserve the existing Bun/Host/provider owners and their contracts; record the exact gap and owner for any exception.
 - Changes limited to output parsing/handling do not require migrating an unchanged launcher. Do not migrate unrelated code; develop reusable supported gaps upstream.
+
+The probe for retired extra pipes lost owned descriptors during garbage collection on Bun `1.3.11` and preserved them on `1.4.2`; [upstream issue #47561](https://github.com/oven-sh/bun/issues/47561) separately reports the double close on `1.3.14`. Linux source qualification and packaged OpenCode delivery share the `1.4.2` baseline.
 
 ## Common commands
 

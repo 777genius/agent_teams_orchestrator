@@ -86,6 +86,7 @@ import {
   waitForOpenCodeAbortableDelay,
   type OpenCodePhaseContext,
   type OpenCodeProvisioningStage,
+  type OpenCodeRuntimeDeadlineError,
   throwOpenCodeAbortReason,
 } from './OpenCodeRuntimeDeadline.js'
 import { normalizeOpenCodeSessionStatus } from './OpenCodeEventTranslator.js'
@@ -4504,6 +4505,16 @@ const OPEN_CODE_STOP_STATUS_DELAYS_MS = [100, 250] as const
 const OPEN_CODE_STOP_ATOMIC_CLEANUP_RESERVE_MS = 1_000
 const OPEN_CODE_STOP_HOST_CLEANUP_RESERVE_MS = 5_000
 
+type OpenCodeStopFailureCode =
+  | 'opencode_stop_session_read_failed'
+  | 'opencode_stop_observer_connect_failed'
+  | 'opencode_stop_abort_failed'
+  | 'opencode_stop_status_read_failed'
+  | 'opencode_stop_idle_wait_failed'
+  | 'opencode_stop_lease_release_failed'
+  | 'opencode_stop_terminal_cas_failed'
+  | 'opencode_stop_observer_dispose_failed'
+
 function isExactStopSession(
   current: OpenCodeSessionRecord | null,
   expected: OpenCodeSessionRecord,
@@ -4626,7 +4637,38 @@ async function runStop(
     OPEN_CODE_STOP_CONCURRENCY,
     async record => {
     let stopped = false
+    let stopFailureRecorded = false
     const memberDiagnostics: string[] = []
+    const recordStopDeadline = (error: OpenCodeRuntimeDeadlineError) => {
+      stopFailureRecorded = true
+      if (memberDiagnostics.includes('opencode_stop_deadline')) return
+      memberDiagnostics.push('opencode_stop_deadline', 'deadline expired')
+      diagnostics.push(teamDiagnostic(
+        'opencode_stop_deadline',
+        `${record.memberName}: OpenCode Stop deadline expired; phase=${error.phase}; remaining=${error.remainingMs}ms`,
+        'error',
+      ))
+    }
+    const recordUnclassifiedStopFailure = () => {
+      if (stopFailureRecorded) return
+      stopFailureRecorded = true
+      memberDiagnostics.push('opencode_stop_status_unconfirmed')
+      diagnostics.push(teamDiagnostic('opencode_stop_status_unconfirmed', 'OpenCode Stop failed', 'error'))
+    }
+    const runStopPhase = async <T>(code: OpenCodeStopFailureCode, operation: () => Promise<T>): Promise<T> => {
+      try {
+        return await operation()
+      } catch (error) {
+        if (isOpenCodeRuntimeDeadlineError(error)) {
+          recordStopDeadline(error)
+        } else {
+          stopFailureRecorded = true
+          memberDiagnostics.push(code)
+          diagnostics.push(teamDiagnostic(code, 'OpenCode Stop phase failed', 'error'))
+        }
+        throw error
+      }
+    }
     try {
       if (isOpenCodeSessionStopped(record)) {
         // Dead-host retirement permits a new launch; it does not attest that
@@ -4648,10 +4690,10 @@ async function runStop(
         // Process absence retires the session; it is not a confirmed Stop
         // receipt, so none is minted. Nothing is killed on this path.
         runtimeDeadline.throwIfExpired('stop_cleanup')
-        const beforeClose = await raceOpenCodeAbortSignal(
+        const beforeClose = await runStopPhase('opencode_stop_session_read_failed', () => raceOpenCodeAbortSignal(
           openCodeSessionStore.get(teamId, laneId, record.memberName),
           stopSignal,
-        )
+        ))
         if (!isExactStopSession(beforeClose, record) || (unregisteredHostPid !== undefined
           && (record.runtimePid !== unregisteredHostPid || beforeClose.runtimePid !== unregisteredHostPid))) {
           diagnostics.push(teamDiagnostic(
@@ -4679,15 +4721,15 @@ async function runStop(
           // absent and the pinned pid is ESRCH-gone, then apply the same CAS.
           terminal = await openCodeHostManager.withConfirmedAbsentHostAuthority(
             { hostKey: record.hostKey, runtimePid: unregisteredHostPid, requireUnregistered: true },
-            () => openCodeSessionStore.markStoppedIfSession(record),
+            () => runStopPhase('opencode_stop_terminal_cas_failed', () => openCodeSessionStore.markStoppedIfSession(record)),
             stopSignal,
           )
         } else {
-          await openCodeSessionBridge.releaseSession(record, { strictLeaseRelease: true })
-          terminal = await openCodeSessionStore.markStoppedIfSession(record)
+          await runStopPhase('opencode_stop_lease_release_failed', () => openCodeSessionBridge.releaseSession(record, { strictLeaseRelease: true }))
+          terminal = await runStopPhase('opencode_stop_terminal_cas_failed', () => openCodeSessionStore.markStoppedIfSession(record))
         }
         if (!terminal) {
-          const current = await openCodeSessionStore.get(teamId, laneId, record.memberName)
+          const current = await runStopPhase('opencode_stop_session_read_failed', () => openCodeSessionStore.get(teamId, laneId, record.memberName))
           if (isExactStopSession(current, record) && current.staleReason === 'runtime_process_gone') {
             memberDiagnostics.push('runtime disappeared without confirmed Stop')
             diagnostics.push(teamDiagnostic(
@@ -4708,10 +4750,10 @@ async function runStop(
         stopped = true
       } else {
         runtimeDeadline.throwIfExpired('stop_abort')
-        const beforeAbort = await raceOpenCodeAbortSignal(
+        const beforeAbort = await runStopPhase('opencode_stop_session_read_failed', () => raceOpenCodeAbortSignal(
           openCodeSessionStore.get(teamId, laneId, record.memberName),
           stopSignal,
-        )
+        ))
         if (!isExactStopSession(beforeAbort, record)) {
           diagnostics.push(teamDiagnostic(
             'opencode_stop_identity_changed',
@@ -4721,16 +4763,17 @@ async function runStop(
           memberDiagnostics.push('identity changed before abort')
           return { record, stopped: false, diagnostics: memberDiagnostics }
         }
-        const stopObserver = await runtimeDeadline.runPhase(
+        const stopObserver = await runStopPhase('opencode_stop_observer_connect_failed', () => runtimeDeadline.runPhase(
           'stop_verify',
           () => openCodeSessionBridge.observeStopIdle(record, requestOptions),
-        )
+        ))
+        let stopBodyThrew = false
         try {
           runtimeDeadline.throwIfExpired('stop_abort')
-          const finalBeforeAbort = await raceOpenCodeAbortSignal(
+          const finalBeforeAbort = await runStopPhase('opencode_stop_session_read_failed', () => raceOpenCodeAbortSignal(
             openCodeSessionStore.get(teamId, laneId, record.memberName),
             stopSignal,
-          )
+          ))
           if (!isExactStopSession(finalBeforeAbort, record)) {
             diagnostics.push(teamDiagnostic(
               'opencode_stop_identity_changed',
@@ -4741,32 +4784,34 @@ async function runStop(
             return { record, stopped: false, diagnostics: memberDiagnostics }
           }
           stopObserver.arm()
-          const abortAccepted = await runtimeDeadline.runPhase(
+          const abortAccepted = await runStopPhase('opencode_stop_abort_failed', () => runtimeDeadline.runPhase(
             'stop_abort',
             () => openCodeSessionBridge.abort(record, requestOptions),
-          )
+          ))
         let observedStatus: 'idle' | 'busy' | 'retry' | 'missing' | 'unrecognized' = 'missing'
-        for (let attempt = 0; attempt < OPEN_CODE_STOP_STATUS_ATTEMPTS; attempt += 1) {
+        for (let attempt = 0; attempt <= OPEN_CODE_STOP_STATUS_ATTEMPTS; attempt += 1) {
           runtimeDeadline.throwIfExpired('stop_verify')
-          if (await stopObserver.waitForIdle(0)) {
+          if (await runStopPhase('opencode_stop_idle_wait_failed', () => stopObserver.waitForIdle(0))) {
             observedStatus = 'idle'
             break
           }
-          const rawStatus = await runtimeDeadline.runPhase(
+          const rawStatus = await runStopPhase('opencode_stop_status_read_failed', () => runtimeDeadline.runPhase(
             'stop_verify',
             () => openCodeSessionBridge.getRawStatus(record, requestOptions),
-          )
+          ))
           const normalized = normalizeOpenCodeSessionStatus(rawStatus)
           observedStatus = rawStatus === null
             ? 'missing'
             : normalized.status ?? 'unrecognized'
           if (observedStatus === 'idle') break
+          // The last backoff also needs a fresh status read after SSE loss.
+          if (attempt === OPEN_CODE_STOP_STATUS_ATTEMPTS) break
           const delayMs = Math.min(
             OPEN_CODE_STOP_STATUS_DELAYS_MS[attempt] ?? 500,
             runtimeDeadline.remainingMs(),
           )
           if (delayMs <= 0) runtimeDeadline.throwIfExpired('stop_verify')
-          if (await stopObserver.waitForIdle(delayMs)) {
+          if (await runStopPhase('opencode_stop_idle_wait_failed', () => stopObserver.waitForIdle(delayMs))) {
             observedStatus = 'idle'
             break
           }
@@ -4797,10 +4842,10 @@ async function runStop(
         }
         if (!abortAccepted) memberDiagnostics.push('already idle')
         runtimeDeadline.throwIfExpired('stop_cleanup')
-        const beforeConfirmation = await raceOpenCodeAbortSignal(
+        const beforeConfirmation = await runStopPhase('opencode_stop_session_read_failed', () => raceOpenCodeAbortSignal(
           openCodeSessionStore.get(teamId, laneId, record.memberName),
           stopSignal,
-        )
+        ))
         if (!isExactStopSession(beforeConfirmation, record)) {
           diagnostics.push(teamDiagnostic(
             'opencode_stop_identity_changed',
@@ -4831,22 +4876,22 @@ async function runStop(
         }
         // Once the atomic lease mutation starts, await it to completion. Racing an
         // uncancellable registry write could remove a lease after a timeout response.
-        await openCodeSessionBridge.releaseSession(record, { strictLeaseRelease: true })
+        await runStopPhase('opencode_stop_lease_release_failed', () => openCodeSessionBridge.releaseSession(record, { strictLeaseRelease: true }))
         const runtime = retained?.confirmedStopRuntime ?? record.stopAuthority?.runtime ?? createRuntimeSnapshot(snapshot)
         let terminal: OpenCodeSessionRecord | null
         try {
-          terminal = await openCodeSessionStore.markStoppedIfSession(record,
+          terminal = await runStopPhase('opencode_stop_terminal_cas_failed', () => openCodeSessionStore.markStoppedIfSession(record,
             runtime.capabilitySnapshotId && record.expectedBehaviorFingerprint
               ? { runtime: { ...runtime, capabilitySnapshotId: runtime.capabilitySnapshotId },
                 expectedBehaviorFingerprint: record.expectedBehaviorFingerprint }
-              : undefined)
+              : undefined))
         } catch (casError) {
           try {
-            const afterCasFailure = await openCodeSessionStore.get(
+            const afterCasFailure = await runStopPhase('opencode_stop_session_read_failed', () => openCodeSessionStore.get(
               teamId,
               laneId,
               record.memberName,
-            )
+            ))
             if (isExactActiveStopSession(afterCasFailure, record)) {
               await openCodeSessionBridge.restoreSessionLease(record)
               diagnostics.push(teamDiagnostic(
@@ -4855,25 +4900,19 @@ async function runStop(
                 'warning',
               ))
             }
-          } catch (compensationError) {
-            const casMessage = casError instanceof Error ? casError.message : String(casError)
-            const compensationMessage = compensationError instanceof Error
-              ? compensationError.message
-              : String(compensationError)
+          } catch {
+            memberDiagnostics.push('opencode_stop_compensation_failed')
             diagnostics.push(teamDiagnostic(
               'opencode_stop_compensation_failed',
-              `${record.memberName}: terminal CAS failed (${casMessage}) and exact lease restoration failed (${compensationMessage})`,
+              `${record.memberName}: terminal CAS failed and exact lease restoration failed`,
               'error',
             ))
-            throw new Error(
-              `OpenCode terminal CAS failed: ${casMessage}; lease restoration failed: ${compensationMessage}`,
-              { cause: casError },
-            )
+            throw casError
           }
           throw casError
         }
         if (!terminal) {
-          const current = await openCodeSessionStore.get(teamId, laneId, record.memberName)
+          const current = await runStopPhase('opencode_stop_session_read_failed', () => openCodeSessionStore.get(teamId, laneId, record.memberName))
           if (isExactStopSession(current, record) && current.staleReason === 'runtime_process_gone') {
             memberDiagnostics.push('runtime disappeared without confirmed Stop')
             diagnostics.push(teamDiagnostic(
@@ -4901,21 +4940,28 @@ async function runStop(
             'error',
           ))
         }
+        } catch (error) {
+          stopBodyThrew = true
+          if (isOpenCodeRuntimeDeadlineError(error)) recordStopDeadline(error)
+          else recordUnclassifiedStopFailure()
+          throw error
         } finally {
-          await stopObserver.dispose()
+          try {
+            await runStopPhase('opencode_stop_observer_dispose_failed', () => stopObserver.dispose())
+          } catch (disposeError) {
+            // Cleanup cannot replace the primary throw, including thrown undefined.
+            // Without a primary throw, disposal still prevents a confirmed Stop.
+            if (!stopBodyThrew) throw disposeError
+          }
         }
       }
     } catch (error) {
       stopped = false
       if (isOpenCodeRuntimeDeadlineError(error)) {
-        memberDiagnostics.push('deadline expired')
-        diagnostics.push(teamDiagnostic(
-          'opencode_stop_deadline',
-          `${record.memberName}: ${error.message}; remaining=${error.remainingMs}ms`,
-          'error',
-        ))
+        recordStopDeadline(error)
       } else {
-        memberDiagnostics.push(error instanceof Error ? error.message : String(error))
+        recordUnclassifiedStopFailure()
+        memberDiagnostics.push('stop failed')
       }
     }
     return { record, stopped, diagnostics: memberDiagnostics }
@@ -4972,21 +5018,21 @@ async function runStop(
         diagnostics.push({
           code: 'opencode_host_cleanup',
           severity: 'info',
-          message: `Disposed ${cleanup.cleaned} OpenCode host${cleanup.cleaned === 1 ? '' : 's'} without active leases for ${projectPath}`,
+          message: `Disposed ${cleanup.cleaned} OpenCode host${cleanup.cleaned === 1 ? '' : 's'} without active leases`,
         })
       }
-      for (const message of cleanup.diagnostics) {
+      if (cleanup.diagnostics.length > 0) {
         diagnostics.push({
           code: 'opencode_host_cleanup_warning',
           severity: 'warning',
-          message,
+          message: 'OpenCode host cleanup reported a warning',
         })
       }
-    } catch (error) {
+    } catch {
       diagnostics.push({
         code: 'opencode_host_cleanup_failed',
         severity: 'warning',
-        message: error instanceof Error ? error.message : String(error),
+        message: 'OpenCode host cleanup failed',
       })
     }
   }

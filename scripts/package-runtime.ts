@@ -14,9 +14,9 @@ const args = process.argv.slice(2)
 const option = (name: string) => args[args.indexOf(name) + 1]
 const platform = option('--platform')
 const pins = JSON.parse(await readFile(new URL('./runtime-bun-pins.json', import.meta.url), 'utf8')) as {
-  version: '1.3.11'; assets: Record<string, { file: string; sha256: string; entry: string; version?: ReturnType<typeof openCodeBunVersion> }>
+  version: '1.4.2'; assets: Record<string, { file: string; sha256: string; entry: string; version?: ReturnType<typeof openCodeBunVersion> }>
 }
-if (!args.includes('--platform') || !platform || !Object.hasOwn(pins.assets, platform) || pins.version !== '1.3.11') {
+if (!args.includes('--platform') || !platform || !Object.hasOwn(pins.assets, platform) || pins.version !== '1.4.2') {
   throw new Error('Unsupported runtime release platform')
 }
 type Asset = { file: string; sha256: string; entry: string; version?: ReturnType<typeof openCodeBunVersion> }

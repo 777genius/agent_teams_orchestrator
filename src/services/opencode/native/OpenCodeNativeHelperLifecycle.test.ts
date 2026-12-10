@@ -1,8 +1,8 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, jest, test } from 'bun:test'
 import type { ChildProcess } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
-import { nativeHelperFailureDiagnostic, observeNativeHelper } from './OpenCodeNativeCustody.js'
+import { nativeHelperFailureDiagnostic, observeNativeHelper, observeNativeMeasurementOutput } from './OpenCodeNativeCustody.js'
 import { observeNativeStartup, type NativeStartupObservation, type NativeStartupPhase } from './OpenCodeNativeStartupDiagnostic.js'
 
 describe('native startup phase observation', () => {
@@ -72,6 +72,143 @@ describe('native startup phase observation', () => {
     expect(await observeNativeStartup(item => observations.push(item), 'birth', () => Promise.resolve(value))).toBe(value)
     expect(observations.map(item => Object.keys(item).sort())).toEqual([['event', 'phase'], ['event', 'phase']])
     expect(observations.every(Object.isFrozen)).toBe(true)
+  })
+})
+
+describe('captured native measurement output', () => {
+  test('captures every chunk when readable EOF arrives before the terminal is consumed', async () => {
+    const stdout = new PassThrough(), output = observeNativeMeasurementOutput(stdout)
+    try {
+      stdout.write('1.18.')
+      stdout.end('34\n')
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(stdout.readableEnded).toBe(true)
+      expect((await output.read()).toString()).toBe('1.18.34\n')
+    } finally { output.dispose(); stdout.destroy() }
+  })
+
+  test('waits for readable EOF but does not require the duplex writable side to end', async () => {
+    const stdout = new PassThrough(), output = observeNativeMeasurementOutput(stdout)
+    let settled = false
+    try {
+      const read = output.read().then(bytes => { settled = true; return bytes })
+      stdout.push(Buffer.from('1.18.3'))
+      await Promise.resolve()
+      expect(settled).toBe(false)
+      stdout.push(Buffer.from('4\n'))
+      stdout.push(null)
+      expect((await read).toString()).toBe('1.18.34\n')
+      expect(stdout.writableEnded).toBe(false)
+    } finally { output.dispose(); stdout.destroy() }
+  })
+
+  test('premature close refuses a truncated but otherwise valid version instead of waiting forever', async () => {
+    const stdout = new PassThrough(), output = observeNativeMeasurementOutput(stdout)
+    let deadline: ReturnType<typeof setTimeout> | undefined
+    try {
+      const read = output.read()
+      stdout.write('1.18.3')
+      stdout.destroy()
+      await expect(Promise.race([read, new Promise<never>((_resolve, reject) => {
+        deadline = setTimeout(() => reject(new Error('TEST output remained pending after close')), 100)
+      })])).rejects.toThrow('Premature close')
+    } finally { clearTimeout(deadline); output.dispose(); stdout.destroy() }
+  })
+
+  test('retains an output error observed before the terminal is consumed', async () => {
+    const stdout = new PassThrough(), output = observeNativeMeasurementOutput(stdout)
+    const failure = new Error('TEST measurement output failure')
+    try {
+      stdout.destroy(failure)
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(await output.read().catch(error => error)).toBe(failure)
+    } finally { output.dispose(); stdout.destroy() }
+  })
+
+  test('a later cancellation cannot replace an unrelated stream failure', async () => {
+    const stdout = new PassThrough(), output = observeNativeMeasurementOutput(stdout)
+    const controller = new AbortController(), reason = new Error('TEST later cancellation')
+    const failure = new Error('TEST original stream failure', { cause: reason })
+    try {
+      stdout.destroy(failure)
+      await new Promise<void>(resolve => setImmediate(resolve))
+      controller.abort(reason)
+      expect(await output.read(controller.signal).catch(error => error)).toBe(failure)
+    } finally { output.dispose(); stdout.destroy() }
+  })
+
+  test('cancellation settles a pending readable without asserting native closure', async () => {
+    const stdout = new PassThrough(), output = observeNativeMeasurementOutput(stdout)
+    const controller = new AbortController(), reason = new Error('TEST startup cancelled')
+    try {
+      const read = output.read(controller.signal)
+      stdout.write('1.18.3')
+      controller.abort(reason)
+      expect(await read.catch(error => error)).toBe(reason)
+      expect(stdout.destroyed).toBe(false)
+      expect(stdout.readableEnded).toBe(false)
+    } finally { output.dispose(); stdout.destroy() }
+  })
+
+  test('an already aborted startup cannot accept even fully drained output', async () => {
+    const stdout = new PassThrough(), output = observeNativeMeasurementOutput(stdout)
+    const controller = new AbortController(), reason = new Error('TEST startup already cancelled')
+    try {
+      stdout.end('1.18.34\n')
+      await new Promise<void>(resolve => setImmediate(resolve))
+      controller.abort(reason)
+      expect(await output.read(controller.signal).catch(error => error)).toBe(reason)
+    } finally { output.dispose(); stdout.destroy() }
+  })
+
+  test('the existing ten-second reply budget refuses a missing EOF without accepting partial bytes', async () => {
+    jest.useFakeTimers()
+    const stdout = new PassThrough(), output = observeNativeMeasurementOutput(stdout)
+    let settled = false
+    try {
+      const read = output.read().then(bytes => { settled = true; return bytes }, error => { settled = true; return error })
+      stdout.write('1.18.3')
+      jest.advanceTimersByTime(9999)
+      await Promise.resolve()
+      expect(settled).toBe(false)
+      jest.advanceTimersByTime(1)
+      expect(await read).toMatchObject({ message: 'native_custody_timeout' })
+      expect(stdout.destroyed).toBe(false)
+      expect(stdout.readableEnded).toBe(false)
+    } finally { output.dispose(); stdout.destroy(); jest.useRealTimers() }
+  })
+
+  for (const chunks of [[Buffer.alloc(4097)], [Buffer.alloc(4096), Buffer.from('x')]]) {
+    test(`refuses output over 4096 bytes across ${chunks.length} chunks`, async () => {
+      const stdout = new PassThrough(), output = observeNativeMeasurementOutput(stdout)
+      try {
+        for (const chunk of chunks) stdout.write(chunk)
+        stdout.end()
+        await expect(output.read()).rejects.toThrow('native_custody_unavailable')
+      } finally { output.dispose(); stdout.destroy() }
+    })
+  }
+
+  test('disposing an unconsumed observation releases its listeners without declaring EOF', async () => {
+    const stdout = new PassThrough(), events = ['data', 'end', 'close', 'error'] as const
+    const counts = events.map(event => stdout.listenerCount(event))
+    const output = observeNativeMeasurementOutput(stdout)
+    output.dispose()
+    await Promise.resolve()
+    expect(events.map(event => stdout.listenerCount(event))).toEqual(counts)
+    expect(stdout.destroyed).toBe(true)
+    expect(stdout.readableEnded).toBe(false)
+    stdout.destroy()
+  })
+
+  test('disposing a pending read closes only its local stream and cannot report successful EOF', async () => {
+    const stdout = new PassThrough(), output = observeNativeMeasurementOutput(stdout)
+    stdout.write('1.18.3')
+    const read = output.read().then(() => 'accepted', () => 'refused')
+    output.dispose()
+    expect(await read).toBe('refused')
+    expect(stdout.destroyed).toBe(true)
+    expect(stdout.readableEnded).toBe(false)
   })
 })
 

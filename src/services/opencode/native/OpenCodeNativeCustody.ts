@@ -6,6 +6,7 @@ import path from 'node:path'
 import { createHash, randomBytes } from 'node:crypto'
 import { observeNativeStartup, type NativeStartupObserver } from './OpenCodeNativeStartupDiagnostic.js'
 import { Transform, type Readable } from 'node:stream'
+import { finished } from 'node:stream/promises'
 import {
   createNativeEpochImages, ensureNativeEpochParent, reclaimRetiredNativeImages,
   verifyNativeImage, verifyNativeEpochDirectories, validateNativeProfileRoot,
@@ -272,15 +273,47 @@ async function openHelper(images: NativeEpochImages, launch = false, measure = f
   }
 }
 
+/** Captured before the measurement packet; exported within this boundary for lifecycle tests. */
+export function observeNativeMeasurementOutput(stdout: Readable) {
+  let output = Buffer.alloc(0), overflow = false
+  const cancellation = new AbortController()
+  // Extra pipes are duplex sockets in the pinned Bun. The helper's terminal
+  // frame proves native closure, not that this separate readable has drained.
+  const ended = finished(stdout, { readable: true, writable: false, cleanup: true, signal: cancellation.signal })
+  void ended.catch(() => undefined)
+  const consume = (bytes: Buffer) => { if (output.length + bytes.length <= 4096) output = Buffer.concat([output, bytes]); else overflow = true }
+  stdout.on('data', consume)
+  return {
+    async read(signal?: AbortSignal): Promise<Buffer> {
+      const abort = () => cancellation.abort(signal?.reason)
+      signal?.addEventListener('abort', abort, { once: true })
+      if (signal?.aborted) abort()
+      // Match the existing helper reply budget. A missing EOF is refusal;
+      // close, timeout or cancellation must never accept a partial version.
+      const timer = setTimeout(() => cancellation.abort(new Error('native_custody_timeout')), 10000)
+      try {
+        await ended
+        signal?.throwIfAborted()
+        fact(!overflow)
+        return output
+      } catch (error) {
+        // finished wraps our cancellation; preserve the existing finite timeout
+        // code or caller reason, without replacing an unrelated stream error.
+        if (cancellation.signal.aborted && error instanceof Error && error.name === 'AbortError' && error.cause === cancellation.signal.reason)
+          throw cancellation.signal.reason
+        throw error
+      } finally { clearTimeout(timer); signal?.removeEventListener('abort', abort) }
+    },
+    // Closing this captured local stream is cleanup, never native exit evidence.
+    dispose() { cancellation.abort(); stdout.off('data', consume); stdout.destroy() },
+  }
+}
+
 /** The copied object is measured before the real profile or HTTP key is sent. */
 async function measurePrivateImage(images: NativeEpochImages, minimum: '1.16.0' | '1.18.0', lifetime: { created(): void; closed(): void }, signal?: AbortSignal,
   startupObserver?: NativeStartupObserver): Promise<string> {
   const probe = await observeNativeStartup(startupObserver, 'measure-helper', () => openHelper(images, false, true, 'measure', startupObserver))
-  let output = Buffer.alloc(0), overflow = false
-  const stdout = probe.child.stdio[3] as Readable
-  const ended = new Promise<void>((resolve, reject) => { stdout.once('end', resolve); stdout.once('error', reject) })
-  void ended.catch(() => undefined)
-  stdout.on('data', (bytes: Buffer) => { if (output.length + bytes.length <= 4096) output = Buffer.concat([output, bytes]); else overflow = true })
+  const output = observeNativeMeasurementOutput(probe.child.stdio[3] as Readable)
   let packetSent = false
   try {
     signal?.throwIfAborted()
@@ -294,10 +327,9 @@ async function measurePrivateImage(images: NativeEpochImages, minimum: '1.16.0' 
     const terminal = await observeNativeStartup(startupObserver, 'measure-terminal', () => probe.stream.next('measure-terminal'))
     fact(terminal.closed === true); lifetime.closed()
     fact(terminal.status === 0)
-    await observeNativeStartup(startupObserver, 'measure-stdout', () => ended)
+    const bytes = await observeNativeStartup(startupObserver, 'measure-stdout', () => output.read(signal))
     signal?.throwIfAborted()
-    fact(!overflow)
-    const text = new TextDecoder('utf-8', { fatal: true }).decode(output)
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
     const match = /^(?:opencode v)?((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))(?:\r?\n)?$/.exec(text)
     const version = match?.[1]
     fact(match?.[0] === text && version && version.startsWith('1.'))
@@ -308,7 +340,7 @@ async function measurePrivateImage(images: NativeEpochImages, minimum: '1.16.0' 
   } catch (error) {
     if (!packetSent && !await probe.closeUnadmitted()) throw new Error(HELPER_CLEANUP_UNCONFIRMED)
     throw error
-  } finally { probe.child.stdin?.end() }
+  } finally { output.dispose(); probe.child.stdin?.end() }
 }
 
 async function control(reference: NativeCustodyReference, action: 'inspect' | 'peer' | 'stop', clientPort?: number): Promise<void> {
