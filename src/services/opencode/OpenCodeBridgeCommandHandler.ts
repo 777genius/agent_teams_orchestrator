@@ -4637,15 +4637,23 @@ async function runStop(
     OPEN_CODE_STOP_CONCURRENCY,
     async record => {
     let stopped = false
+    let stopFailureRecorded = false
     const memberDiagnostics: string[] = []
     const recordStopDeadline = (error: OpenCodeRuntimeDeadlineError) => {
+      stopFailureRecorded = true
       if (memberDiagnostics.includes('opencode_stop_deadline')) return
       memberDiagnostics.push('opencode_stop_deadline', 'deadline expired')
       diagnostics.push(teamDiagnostic(
         'opencode_stop_deadline',
-        `${record.memberName}: ${error.message}; remaining=${error.remainingMs}ms`,
+        `${record.memberName}: OpenCode Stop deadline expired; phase=${error.phase}; remaining=${error.remainingMs}ms`,
         'error',
       ))
+    }
+    const recordUnclassifiedStopFailure = () => {
+      if (stopFailureRecorded) return
+      stopFailureRecorded = true
+      memberDiagnostics.push('opencode_stop_status_unconfirmed')
+      diagnostics.push(teamDiagnostic('opencode_stop_status_unconfirmed', 'OpenCode Stop failed', 'error'))
     }
     const runStopPhase = async <T>(code: OpenCodeStopFailureCode, operation: () => Promise<T>): Promise<T> => {
       try {
@@ -4654,6 +4662,7 @@ async function runStop(
         if (isOpenCodeRuntimeDeadlineError(error)) {
           recordStopDeadline(error)
         } else {
+          stopFailureRecorded = true
           memberDiagnostics.push(code)
           diagnostics.push(teamDiagnostic(code, 'OpenCode Stop phase failed', 'error'))
         }
@@ -4758,6 +4767,7 @@ async function runStop(
           'stop_verify',
           () => openCodeSessionBridge.observeStopIdle(record, requestOptions),
         ))
+        let stopBodyThrew = false
         try {
           runtimeDeadline.throwIfExpired('stop_abort')
           const finalBeforeAbort = await runStopPhase('opencode_stop_session_read_failed', () => raceOpenCodeAbortSignal(
@@ -4890,20 +4900,14 @@ async function runStop(
                 'warning',
               ))
             }
-          } catch (compensationError) {
-            const casMessage = casError instanceof Error ? casError.message : String(casError)
-            const compensationMessage = compensationError instanceof Error
-              ? compensationError.message
-              : String(compensationError)
+          } catch {
+            memberDiagnostics.push('opencode_stop_compensation_failed')
             diagnostics.push(teamDiagnostic(
               'opencode_stop_compensation_failed',
-              `${record.memberName}: terminal CAS failed (${casMessage}) and exact lease restoration failed (${compensationMessage})`,
+              `${record.memberName}: terminal CAS failed and exact lease restoration failed`,
               'error',
             ))
-            throw new Error(
-              `OpenCode terminal CAS failed: ${casMessage}; lease restoration failed: ${compensationMessage}`,
-              { cause: casError },
-            )
+            throw casError
           }
           throw casError
         }
@@ -4937,10 +4941,18 @@ async function runStop(
           ))
         }
         } catch (error) {
+          stopBodyThrew = true
           if (isOpenCodeRuntimeDeadlineError(error)) recordStopDeadline(error)
+          else recordUnclassifiedStopFailure()
           throw error
         } finally {
-          await runStopPhase('opencode_stop_observer_dispose_failed', () => stopObserver.dispose())
+          try {
+            await runStopPhase('opencode_stop_observer_dispose_failed', () => stopObserver.dispose())
+          } catch (disposeError) {
+            // Cleanup cannot replace the primary throw, including thrown undefined.
+            // Without a primary throw, disposal still prevents a confirmed Stop.
+            if (!stopBodyThrew) throw disposeError
+          }
         }
       }
     } catch (error) {
@@ -4948,7 +4960,8 @@ async function runStop(
       if (isOpenCodeRuntimeDeadlineError(error)) {
         recordStopDeadline(error)
       } else {
-        memberDiagnostics.push(error instanceof Error ? error.message : String(error))
+        recordUnclassifiedStopFailure()
+        memberDiagnostics.push('stop failed')
       }
     }
     return { record, stopped, diagnostics: memberDiagnostics }
@@ -5005,21 +5018,21 @@ async function runStop(
         diagnostics.push({
           code: 'opencode_host_cleanup',
           severity: 'info',
-          message: `Disposed ${cleanup.cleaned} OpenCode host${cleanup.cleaned === 1 ? '' : 's'} without active leases for ${projectPath}`,
+          message: `Disposed ${cleanup.cleaned} OpenCode host${cleanup.cleaned === 1 ? '' : 's'} without active leases`,
         })
       }
-      for (const message of cleanup.diagnostics) {
+      if (cleanup.diagnostics.length > 0) {
         diagnostics.push({
           code: 'opencode_host_cleanup_warning',
           severity: 'warning',
-          message,
+          message: 'OpenCode host cleanup reported a warning',
         })
       }
-    } catch (error) {
+    } catch {
       diagnostics.push({
         code: 'opencode_host_cleanup_failed',
         severity: 'warning',
-        message: error instanceof Error ? error.message : String(error),
+        message: 'OpenCode host cleanup failed',
       })
     }
   }

@@ -39,7 +39,7 @@ test('producer emits one independently readable, byte-bound ZIP without a duplic
     expect(descriptor.archive.entries).toBe(Object.keys(entries).length)
     expect(descriptor.archive.expandedBytes).toBe(Object.values(entries).reduce((sum, bytes) => sum + bytes.length, 0))
     expect(descriptor.manifest.sha256).toBe(sha(manifestBytes))
-    expect(descriptor.requiredBunVersion).toBe('1.3.11')
+    expect(descriptor.requiredBunVersion).toBe('1.4.2')
     expect(manifest.files.some(row => row.path === descriptor.manifest.file)).toBe(false)
     expect(manifest.files.some(row => row.path === 'local-cli/cli.js')).toBe(false)
     expect(manifest.files.find(row => row.path === 'local-cli/TEST-helper')).toMatchObject({ executable: process.platform !== 'win32' })

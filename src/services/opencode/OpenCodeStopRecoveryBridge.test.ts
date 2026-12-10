@@ -114,23 +114,28 @@ test('sibling lane atomic publication during Stop re-admits the exact original s
 })
 
 for (const stopped of [true, false]) test(`wire Stop retains original ${stopped} and replay bypasses host/message status`, async () => {
+  const privateFailure = 'private Stop token=secret /private/session'
   const abort = track(spyOn(openCodeSessionBridge, 'abort').mockImplementation(async () => {
-    if (!stopped) throw new Error('abort transport uncertain')
+    if (!stopped) throw new Error(privateFailure)
     return true
   }))
   const original = await executeOpenCodeBridgeCommandEnvelope(envelope('opencode.stopTeam', stopBody()))
   expect(original.ok).toBe(true)
   if (!original.ok) throw new Error(original.error.message)
   expect(original.data.stopped).toBe(stopped)
+  expect(JSON.stringify(original)).not.toContain(privateFailure)
+  expect(await readFile(path.join(dir, 'sessions.json'), 'utf8')).not.toContain(privateFailure)
   store = new OpenCodeSessionStore(path.join(dir, 'sessions.json'))
   const lookup = await executeOpenCodeBridgeCommandEnvelope(envelope('opencode.stopOutcome', { stopRecovery: request }))
   expect(lookup.ok).toBe(true)
   if (!lookup.ok) throw new Error(lookup.error.message)
   expect(lookup.data.status).toBe('completed')
   expect(lookup.data.receipt.data).toEqual(original.data)
+  expect(JSON.stringify(lookup)).not.toContain(privateFailure)
   const replay = await executeOpenCodeBridgeCommandEnvelope(envelope('opencode.stopTeam', stopBody()))
   expect(replay.ok).toBe(true)
   if (replay.ok) expect(replay.data).toEqual(original.data)
+  expect(JSON.stringify(replay)).not.toContain(privateFailure)
   expect(abort).toHaveBeenCalledTimes(1)
 })
 

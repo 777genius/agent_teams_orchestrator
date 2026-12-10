@@ -1,11 +1,14 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { closeSync, fstatSync, openSync } from 'node:fs'
 import { chmod, copyFile, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises'
 import { connect, createServer, type Socket } from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
+import { finished } from 'node:stream/promises'
+import type { Readable } from 'node:stream'
 import { OpenCodeClientFactory } from '../OpenCodeClientFactory.js'
 import { launchNativeCustody, recoverNativeCustody, nativeCustodyForEndpoint, bindNativeRequestOwner, nativeHelperFailureDiagnostic, resolveNativeCustodyHelper, type NativeCustody } from './OpenCodeNativeCustody.js'
 import { OpenCodeHostManager } from '../OpenCodeHostManager.js'
@@ -141,6 +144,64 @@ describe.skipIf(process.platform !== 'linux')('physical Linux native custody', (
       }
     } catch (error) { reportHelperFailure(error); preserve = true; throw error }
   }
+  test('retired helper output pipes cannot close unrelated descriptors during garbage collection', async () => {
+    // Exercise the real runtime's extra-fd ownership without claiming native custody.
+    // Bun 1.3.11 retains these descriptors after the Socket owner has closed them.
+    async function retireOutputs() {
+      const child = spawn(original, ['--version'], { env: {}, stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'] })
+      let closedObserved = false, failed = false
+      const closure = new Promise<void>(resolve => child.once('close', () => { closedObserved = true; resolve() }))
+      const closed = new Promise<void>((resolve, reject) => {
+        child.once('error', reject)
+        child.once('close', (code, signal) => code === 0 && signal === null ? resolve() : reject(new Error('TEST_output_fixture_exit')))
+      })
+      const outputs = child.stdio.slice(1) as Readable[]
+      const drained = outputs.map(output => finished(output, {
+        readable: true, writable: false, cleanup: true, signal: AbortSignal.timeout(2000),
+      }))
+      for (const output of outputs) output.resume()
+      try { await Promise.all([closed, ...drained]) }
+      catch (error) { failed = true; throw error }
+      finally {
+        for (const output of outputs) output.destroy()
+        if (!closedObserved) {
+          try { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL') }
+          catch { /* Still join the captured child's closure below. */ }
+          let timer: ReturnType<typeof setTimeout> | undefined
+          try { await Promise.race([closure, new Promise<void>(resolve => { timer = setTimeout(resolve, 2500) })]) }
+          finally { clearTimeout(timer) }
+          if (!closedObserved) {
+            preserve = true
+            if (!failed) throw new Error('TEST_output_fixture_cleanup_unconfirmed')
+          }
+        }
+      }
+    }
+    await retireOutputs()
+    const sentinels: Array<{ fd: number; dev: bigint; ino: bigint }> = []
+    try {
+      for (let index = 0; index < 24; index++) {
+        const fd = openSync(path.join(root, `descriptor-sentinel-${index}`), 'wx', 0o600)
+        const { dev, ino } = fstatSync(fd, { bigint: true })
+        sentinels.push({ fd, dev, ino })
+      }
+      Bun.gc(true)
+      await Bun.sleep(20)
+      Bun.gc(true)
+      const lost = sentinels.filter(item => {
+        try { const current = fstatSync(item.fd, { bigint: true }); return current.dev !== item.dev || current.ino !== item.ino }
+        catch { return true }
+      })
+      expect(lost.length).toBe(0)
+    } finally {
+      for (const item of sentinels) {
+        try {
+          const current = fstatSync(item.fd, { bigint: true })
+          if (current.dev === item.dev && current.ino === item.ino) closeSync(item.fd)
+        } catch { /* An invalidated descriptor is never reused as cleanup authority. */ }
+      }
+    }
+  })
   test('the ordinary production factory refuses an unbound foreign listener before HTTP bytes', async () => {
     let bytes = 0
     const sockets = new Set<Socket>()
