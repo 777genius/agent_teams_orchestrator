@@ -170,6 +170,15 @@ async function stopTestChild(child: ChildProcess): Promise<void> {
   child.kill('SIGTERM'); await boundOpenCodeRead(exited, 3000)
 }
 
+/** Serialized into the fresh Darwin CLI fixtures, before their source import. */
+function darwinControlTimings(scenario: 'status' | 'close') {
+  const started = performance.now()
+  return (phase: 'before-import' | 'after-import' | 'after-discovery' | 'after-status' | 'after-listen' | 'after-close') => {
+    process.stderr.write(JSON.stringify({ event: 'TEST_darwin_run_control_phase', scenario, phase,
+      elapsedMs: Math.round(performance.now() - started) }) + '\n')
+  }
+}
+
 /** Serialized after Bun transpilation; the complete kernel peer remains typechecked here. */
 function socketEndpointPeer(fs: typeof import('node:fs'), net: typeof import('node:net')): void {
   const directory = process.argv[1]
@@ -193,7 +202,7 @@ describe('private run control with separate synthetic CLI processes', () => {
     const parent = await realpath(await mkdtemp(path.join(os.tmpdir(), 'TEST-darwin-control-')))
     const root = path.join(parent, 'durable-owner-directory-'.repeat(7))
     await mkdir(root, { mode: 0o700 })
-    const directory = await reserveRunControlDirectory(root, binding, 'a'.repeat(64)), cwd = process.cwd(), deadline = Date.now() + 20_000
+    const directory = await reserveRunControlDirectory(root, binding, 'a'.repeat(64)), cwd = process.cwd(), deadline = Date.now() + 30_000
     const control = await serveOpenCodeV2RunControl(directory, binding, deadline, 'a'.repeat(64),
       async () => ({ kind: 'status', state: 'starting', members: [], deadline }))
     requireUnixControl(control.record)
@@ -203,10 +212,20 @@ describe('private run control with separate synthetic CLI processes', () => {
       expect(control.record.process.startTicks).toMatch(/^\d+:[1-9]\d*$/)
       expect(await requestOpenCodeV2Run(control.record, { operation: 'status' }, 5000)).toEqual({ kind: 'status', state: 'starting', members: [], deadline })
       const module = fileURLToPath(new URL('./OpenCodeV2RunControl.ts', import.meta.url))
-      const freshCLI = await execute(process.execPath, ['-e', `import {discoverOpenCodeV2Run,requestOpenCodeV2Run} from ${JSON.stringify(module)};
+      // Like the neighboring source CLI fixtures, the outer 20s includes cold
+      // import and identity reads. The status protocol/read deadline stays 5s;
+      // it is not an absolute watchdog around those preparation steps.
+      const freshCLI = await execute(process.execPath, ['-e', `const mark=(${darwinControlTimings.toString()})('status');
+        mark('before-import');
+        const {discoverOpenCodeV2Run,requestOpenCodeV2Run}=await import(${JSON.stringify(module)});
+        mark('after-import');
         const record=await discoverOpenCodeV2Run(${JSON.stringify(root)},'TEST-team','TEST-run');
+        mark('after-discovery');
         if(!record) throw Error('TEST_missing_original');
-        console.log(JSON.stringify({pid:process.pid,result:await requestOpenCodeV2Run(record,{operation:'status'},5000)}));`], { cwd: parent, timeout: 10_000 })
+        const result=await requestOpenCodeV2Run(record,{operation:'status'},5000);
+        mark('after-status');
+        console.log(JSON.stringify({pid:process.pid,result}));`], { cwd: parent, timeout: 20_000 })
+      process.stderr.write(freshCLI.stderr)
       const fresh = JSON.parse(freshCLI.stdout)
       expect(fresh.result).toEqual({ kind: 'status', state: 'starting', members: [], deadline })
       await expect(readRunProcessIdentity(fresh.pid)).rejects.toMatchObject({ code: 'ESRCH' })
@@ -222,13 +241,19 @@ describe('private run control with separate synthetic CLI processes', () => {
     const module = fileURLToPath(new URL('./OpenCodeV2RunControl.ts', import.meta.url))
     try {
       await writeFile(path.join(root, 'control.sock'), 'TEST foreign sentinel', { mode: 0o600 })
-      const result = await execute(process.execPath, ['-e', `import {reserveRunControlDirectory,serveOpenCodeV2RunControl} from ${JSON.stringify(module)};
+      const result = await execute(process.execPath, ['-e', `const mark=(${darwinControlTimings.toString()})('close');
+        mark('before-import');
+        const {reserveRunControlDirectory,serveOpenCodeV2RunControl}=await import(${JSON.stringify(module)});
+        mark('after-import');
         import {readFile,lstat} from 'node:fs/promises';
         const binding=${JSON.stringify(binding)}, directory=await reserveRunControlDirectory(process.cwd(),binding,'a'.repeat(64));
         const control=await serveOpenCodeV2RunControl(directory,binding,Date.now()+5000,'a'.repeat(64),async()=>{throw Error('TEST_no_operation')});
+        mark('after-listen');
         await control.close();
+        mark('after-close');
         console.log(JSON.stringify({sentinel:await readFile('control.sock','utf8'),socketGone:await lstat(control.record.socketPath).then(()=>false,e=>e.code==='ENOENT')}));`],
-        { cwd: root, timeout: 10_000 })
+        { cwd: root, timeout: 20_000 })
+      process.stderr.write(result.stderr)
       expect(JSON.parse(result.stdout)).toEqual({ sentinel: 'TEST foreign sentinel', socketGone: true })
     } finally { await rm(root, { recursive: true, force: true }) }
   })
