@@ -2785,6 +2785,184 @@ describe('OpenCodeBridgeCommandHandler', () => {
       expect(events).toEqual(['observer-connected', 'observer-armed', 'abort', 'release', 'cas'])
     })
 
+    for (const finalStatus of ['idle', 'busy', null] as const) {
+      test(`reads fresh ${finalStatus ?? 'missing'} status after the final backoff without SSE idle`, async () => {
+        const record = buildRecord()
+        let elapsed = 0; let releases = 0; let marks = 0
+        const statusReadTimes: number[] = []
+        const delays: number[] = []
+        openCodeSessionStore.list = async () => [record]
+        openCodeSessionBridge.observeStopIdle = async () => ({
+          arm: () => {},
+          currentStatus: () => null,
+          waitForIdle: async delay => {
+            if (delay > 0) { delays.push(delay); elapsed += delay }
+            return false
+          },
+          dispose: async () => {},
+        })
+        openCodeSessionBridge.abort = async () => true
+        openCodeSessionBridge.getRawStatus = async () => {
+          statusReadTimes.push(elapsed)
+          return elapsed >= 850 ? finalStatus : 'busy'
+        }
+        openCodeSessionBridge.releaseSession = async (_record, options) => {
+          expect(options?.strictLeaseRelease).toBe(true)
+          releases += 1
+        }
+        openCodeSessionStore.markStoppedIfSession = async current => {
+          marks += 1
+          return { ...record, ...current, stoppedAt: '2026-09-05T00:00:00.000Z' }
+        }
+
+        const result = await executeOpenCodeBridgeCommandEnvelope(buildEnvelope('opencode.stopTeam', {
+          teamId: record.teamId, laneId: record.laneId, runId: record.runId,
+        }))
+
+        expect(result.ok).toBe(true)
+        if (!result.ok) return
+        expect(delays).toEqual([100, 250, 500])
+        expect(statusReadTimes).toEqual([0, 100, 350, 850])
+        expect(result.data.stopped).toBe(finalStatus === 'idle')
+        expect({ releases, marks }).toEqual(finalStatus === 'idle'
+          ? { releases: 1, marks: 1 }
+          : { releases: 0, marks: 0 })
+        if (finalStatus !== 'idle') {
+          expect(result.data.diagnostics.map(item => item.code)).toContain('opencode_stop_status_unconfirmed')
+        }
+      })
+    }
+
+    test('a deadline during the final backoff prevents its status poll and lease release', async () => {
+      const record = buildRecord()
+      let statusReads = 0; let releases = 0
+      openCodeSessionStore.list = async () => [record]
+      openCodeSessionBridge.observeStopIdle = async () => ({
+        arm: () => {},
+        currentStatus: () => null,
+        waitForIdle: async delay => {
+          if (delay === 500) throw new OpenCodeRuntimeDeadlineError('stop_verify', 850, 851)
+          return false
+        },
+        dispose: async () => {},
+      })
+      openCodeSessionBridge.abort = async () => true
+      openCodeSessionBridge.getRawStatus = async () => { statusReads += 1; return 'busy' }
+      openCodeSessionBridge.releaseSession = async () => { releases += 1 }
+
+      const result = await executeOpenCodeBridgeCommandEnvelope(buildEnvelope('opencode.stopTeam', {
+        teamId: record.teamId, laneId: record.laneId, runId: record.runId,
+      }))
+
+      expect(result.ok).toBe(true)
+      if (!result.ok) return
+      expect(result.data.stopped).toBe(false)
+      expect({ statusReads, releases }).toEqual({ statusReads: 3, releases: 0 })
+      expect(result.data.diagnostics.map(item => item.code)).toEqual(['opencode_stop_deadline'])
+    })
+
+    for (const phase of ['session_read', 'observer_connect', 'abort', 'status_read',
+      'idle_wait', 'lease_release', 'terminal_cas', 'observer_dispose'] as const) {
+      test(`retains a finite ${phase} failure without exposing exception text in phase diagnostics`, async () => {
+        const record = buildRecord()
+        const privateMessage = 'private-provider-token /private/session/path?token=secret'
+        const fail = async (): Promise<never> => { throw new Error(privateMessage) }
+        openCodeSessionStore.list = async () => [record]
+        openCodeSessionBridge.abort = phase === 'abort' ? fail : async () => true
+        openCodeSessionBridge.getRawStatus = phase === 'status_read' ? fail : async () => 'idle'
+        openCodeSessionBridge.observeStopIdle = phase === 'observer_connect' ? fail : async () => ({
+          arm: () => {},
+          currentStatus: () => null,
+          waitForIdle: phase === 'idle_wait' ? fail : async () => false,
+          dispose: phase === 'observer_dispose' ? fail : async () => {},
+        })
+        if (phase === 'session_read') openCodeSessionStore.get = fail
+        if (phase === 'lease_release') openCodeSessionBridge.releaseSession = fail
+        if (phase === 'terminal_cas') openCodeSessionStore.markStoppedIfSession = fail
+
+        const result = await executeOpenCodeBridgeCommandEnvelope(buildEnvelope('opencode.stopTeam', {
+          teamId: record.teamId, laneId: record.laneId, runId: record.runId,
+        }))
+
+        expect(result.ok).toBe(true)
+        if (!result.ok) return
+        expect(result.data.stopped).toBe(false)
+        expect(result.data.diagnostics).toContainEqual({
+          code: `opencode_stop_${phase}_failed`, severity: 'error', message: 'OpenCode Stop phase failed',
+        })
+        expect(result.data.members.alice?.diagnostics).toContain(`opencode_stop_${phase}_failed`)
+        expect(JSON.stringify(result.data.diagnostics)).not.toContain(privateMessage)
+      })
+    }
+
+    test('observer disposal preserves the finite code for the original failing Stop phase', async () => {
+      const record = buildRecord()
+      openCodeSessionStore.list = async () => [record]
+      openCodeSessionBridge.abort = async () => true
+      openCodeSessionBridge.getRawStatus = async () => { throw new Error('private status failure') }
+      openCodeSessionBridge.observeStopIdle = async () => ({
+        arm: () => {},
+        currentStatus: () => null,
+        waitForIdle: async () => false,
+        dispose: async () => { throw new Error('private disposal failure') },
+      })
+
+      const result = await executeOpenCodeBridgeCommandEnvelope(buildEnvelope('opencode.stopTeam', {
+        teamId: record.teamId, laneId: record.laneId, runId: record.runId,
+      }))
+
+      expect(result.ok).toBe(true)
+      if (!result.ok) return
+      expect(result.data.stopped).toBe(false)
+      expect(result.data.diagnostics.map(item => item.code)).toEqual([
+        'opencode_stop_status_read_failed', 'opencode_stop_observer_dispose_failed',
+      ])
+      expect(JSON.stringify(result.data.diagnostics)).not.toContain('private')
+    })
+
+    test('observer disposal cannot replace the original finite Stop deadline', async () => {
+      const originalPerformanceNow = Object.getOwnPropertyDescriptor(performance, 'now')
+      let monotonicNow = 1_000
+      Object.defineProperty(performance, 'now', { configurable: true, value: () => monotonicNow })
+      try {
+        const record = buildRecord()
+        let statusReads = 0; let releases = 0
+        openCodeSessionStore.list = async () => [record]
+        openCodeSessionBridge.abort = async () => true
+        openCodeSessionBridge.getRawStatus = async () => { statusReads += 1; return 'busy' }
+        openCodeSessionBridge.releaseSession = async () => { releases += 1 }
+        openCodeSessionBridge.observeStopIdle = async () => ({
+          arm: () => {},
+          currentStatus: () => null,
+          waitForIdle: async delay => {
+            if (delay === 500) monotonicNow = 1_851
+            return false
+          },
+          dispose: async () => { throw new Error('private disposal failure') },
+        })
+
+        const result = await executeOpenCodeBridgeCommandEnvelope({
+          ...buildEnvelope('opencode.stopTeam', {
+            teamId: record.teamId, laneId: record.laneId, runId: record.runId,
+          }),
+          timeoutMs: 850,
+        })
+
+        expect(result.ok).toBe(true)
+        if (!result.ok) return
+        expect(result.data.stopped).toBe(false)
+        expect({ statusReads, releases }).toEqual({ statusReads: 3, releases: 0 })
+        expect(result.data.diagnostics.filter(item => item.severity === 'error').map(item => item.code)).toEqual([
+          'opencode_stop_deadline', 'opencode_stop_observer_dispose_failed',
+        ])
+        expect(result.data.members.alice?.diagnostics.filter(code => code === 'opencode_stop_deadline')).toHaveLength(1)
+        expect(JSON.stringify(result.data.diagnostics)).not.toContain('private')
+      } finally {
+        if (originalPerformanceNow) Object.defineProperty(performance, 'now', originalPerformanceNow)
+        else delete (performance as { now?: () => number }).now
+      }
+    })
+
     test('4. a session that remains busy keeps its lease and terminal marker', async () => {
       const record = buildRecord()
       let statusReads = 0; let releases = 0; let marks = 0
@@ -2803,7 +2981,7 @@ describe('OpenCodeBridgeCommandHandler', () => {
       expect(result.data.members.alice).toEqual({
         sessionId: record.opencodeSessionId, stopped: false, diagnostics: ['still busy'],
       })
-      expect(statusReads).toBe(3)
+      expect(statusReads).toBe(4)
       expect({ releases, marks }).toEqual({ releases: 0, marks: 0 })
     })
 
@@ -2918,7 +3096,7 @@ describe('OpenCodeBridgeCommandHandler', () => {
       if (!result.ok) return
       expect(result.data.stopped).toBe(false)
       expect(result.data.members.alice?.stopped).toBe(true)
-      expect(result.data.members.bob?.diagnostics).toEqual(['bob transport failed'])
+      expect(result.data.members.bob?.diagnostics).toEqual(['opencode_stop_abort_failed', 'bob transport failed'])
       expect(result.data.members.carol?.stopped).toBe(true)
     })
 
@@ -3213,7 +3391,7 @@ describe('OpenCodeBridgeCommandHandler', () => {
       expect(result.ok).toBe(true)
       if (!result.ok) return
       expect(result.data.stopped).toBe(false)
-      expect(result.data.members.alice?.diagnostics).toEqual(['terminal CAS failed'])
+      expect(result.data.members.alice?.diagnostics).toEqual(['opencode_stop_terminal_cas_failed', 'terminal CAS failed'])
       expect(result.data.diagnostics).toContainEqual({
         code: 'opencode_stop_lease_restored',
         severity: 'warning',
@@ -3243,7 +3421,7 @@ describe('OpenCodeBridgeCommandHandler', () => {
       expect(result.ok).toBe(true)
       if (!result.ok) return
       expect(result.data.stopped).toBe(false)
-      expect(result.data.members.alice?.diagnostics).toEqual(['terminal CAS failed'])
+      expect(result.data.members.alice?.diagnostics).toEqual(['opencode_stop_terminal_cas_failed', 'terminal CAS failed'])
       expect(result.data.diagnostics.map(item => item.code)).not.toContain('opencode_stop_lease_restored')
       expect(restores).toBe(0)
     })
@@ -3263,6 +3441,7 @@ describe('OpenCodeBridgeCommandHandler', () => {
       if (!result.ok) return
       expect(result.data.stopped).toBe(false)
       expect(result.data.members.alice?.diagnostics).toEqual([
+        'opencode_stop_terminal_cas_failed',
         'OpenCode terminal CAS failed: terminal CAS failed; lease restoration failed: lease restore failed',
       ])
       expect(result.data.diagnostics).toContainEqual({
@@ -9920,7 +10099,7 @@ describe('OpenCodeBridgeCommandHandler', () => {
     expect(result.data.members.bob).toEqual({
       sessionId: 'session-bob',
       stopped: false,
-      diagnostics: ['bob abort failed'],
+      diagnostics: ['opencode_stop_abort_failed', 'bob abort failed'],
     })
     expect(result.data.members.jack).toBeUndefined()
     expect(abortedMembers).toEqual(['bob'])
