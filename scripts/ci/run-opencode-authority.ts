@@ -10,6 +10,7 @@ const files = [
   'src/services/opencode/OpenCodeSelectedSessionAuthority.test.ts',
   'src/services/opencode/OpenCodeGroupChatCapability.test.ts',
   'src/services/opencode/OpenCodeBridgeCommandHandler.test.ts',
+  'src/services/opencode/OpenCodeStopObserver.test.ts',
   'src/services/opencode/OpenCodeStopRecovery.test.ts',
   'src/services/opencode/OpenCodeStopRecoveryBridge.test.ts',
   'src/services/opencode/OpenCodeStrictLaunchCoordinator.test.ts',

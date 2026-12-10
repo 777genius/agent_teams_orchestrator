@@ -80,7 +80,8 @@ export async function startOpenCodeStopObserver(params: {
         result.diagnostics[0] ?? 'OpenCode stop event stream closed before server.connected',
       ))
     }
-    settleIdle(false)
+    // EOF is not idle evidence. Keep the proof pending so the caller's
+    // bounded, abortable status-poll backoff still runs after stream loss.
     return result
   })
 
