@@ -2767,7 +2767,8 @@ describe('OpenCodeBridgeCommandHandler', () => {
       openCodeSessionBridge.abort = async () => { events.push('abort'); return true }
       openCodeSessionBridge.getRawStatus = async () => statuses.shift() ?? 'idle'
       openCodeSessionBridge.releaseSession = async (_record, options) => {
-        expect(options).toEqual({ strictLeaseRelease: true })
+        // The Stop deadline bounds only the wait for the shared registry gate.
+        expect(options).toEqual({ strictLeaseRelease: true, signal: expect.any(AbortSignal) })
         events.push('release')
       }
       openCodeSessionStore.markStoppedIfSession = async current => {
@@ -3613,7 +3614,7 @@ describe('OpenCodeBridgeCommandHandler', () => {
         openCodeSessionStore.list = async () => [stored]
         openCodeSessionBridge.abort = async () => { aborts += 1; return true }
         openCodeSessionBridge.releaseSession = async (_record, options) => {
-          expect(options).toEqual({ strictLeaseRelease: true })
+          expect(options).toEqual({ strictLeaseRelease: true, signal: expect.any(AbortSignal) })
           releases += 1
         }
         openCodeSessionStore.markStoppedIfSession = async () => {

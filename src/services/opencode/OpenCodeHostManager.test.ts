@@ -2349,6 +2349,112 @@ describe('OpenCodeHostManager', () => {
     }
   })
 
+  test('deadline-bound lease releases queue behind a long registry gate holder', async () => {
+    const tempDir = await mkdtemp(path.join(os.tmpdir(), 'opencode-host-registry-'))
+    const registryPath = path.join(tempDir, 'host-registry.json')
+    const lease = {
+      teamId: 'team-a', laneId: 'exhaustion', memberName: 'alice', runId: 'run-1', sessionId: 'session-alice',
+    }
+    const leaseKey = 'team-a::exhaustion::alice'
+    const preflight = { teamId: 'team-a', laneId: 'exhaustion', memberName: 'preflight' }
+    const preflightKey = 'team-a::exhaustion::preflight'
+    const leaseRecord = (input: Record<string, string>, key: string) => ({ ...input, leaseKey: key,
+      createdAt: '2026-04-24T10:00:00.000Z', updatedAt: '2026-04-24T10:00:00.000Z' })
+    let releaseGate: (() => Promise<void>) | undefined
+    try {
+      await writeFile(registryPath, JSON.stringify({ schemaVersion: 1, hosts: { 'host-key': {
+        hostKey: 'host-key', profileRootKey: 'profile-root', projectPath: '/tmp/project',
+        projectBehaviorFingerprint: 'behavior-v1', baseUrl: 'http://127.0.0.1:43115', port: 43115,
+        pid: 43115, version: '1.4.0', resolvedConfigFingerprint: null, updatedAt: '2026-04-24T10:00:00.000Z',
+        leases: { [leaseKey]: leaseRecord(lease, leaseKey), [preflightKey]: leaseRecord(preflight, preflightKey) },
+      } } }), 'utf8')
+      await writeFile(`${registryPath}.lock`, '')
+      // A sibling lane's stale-host cleanup keeps the gate while it terminates its host.
+      releaseGate = await lockfile.lock(`${registryPath}.lock`, { retries: 0 })
+      const manager = new OpenCodeHostManager({
+        now: () => new Date('2026-04-24T10:01:00.000Z'),
+        persistentRegistryPath: registryPath,
+      })
+      const leases = async () => (JSON.parse(await readFile(registryPath, 'utf8')) as {
+        hosts: Record<string, { leases?: Record<string, unknown> }>
+      }).hosts['host-key']?.leases
+
+      let queuedSettled = false
+      const queued = manager.releaseHostLeaseStrict('host-key', lease, AbortSignal.timeout(15_000))
+        .finally(() => { queuedSettled = true })
+      const cancelled = new AbortController()
+      const cancelledRelease = manager.releaseHostLeaseStrict('host-key', lease, cancelled.signal)
+      setTimeout(() => cancelled.abort(new Error('TEST stop deadline')), 50)
+      await expect(cancelledRelease).rejects.toThrow('TEST stop deadline')
+      // Without a deadline the bounded fallback window is unchanged and fails
+      // closed; a release whose deadline has passed gets that same window only.
+      await Promise.all([
+        expect(manager.releaseHostLeaseStrict('host-key', lease)).rejects.toMatchObject({ code: 'ELOCKED' }),
+        expect(manager.releaseHostLease('host-key', preflight, AbortSignal.abort(new Error('TEST expired'))))
+          .rejects.toMatchObject({ code: 'ELOCKED' }),
+      ])
+      expect(queuedSettled).toBe(false)
+      expect(Object.keys(await leases() ?? {}).sort()).toEqual([leaseKey, preflightKey].sort())
+
+      // A non-strict release whose deadline passes mid-wait is never worse than
+      // one without a deadline: it still gets the bounded window afterwards.
+      const expiring = new AbortController()
+      const fallback = manager.releaseHostLease('host-key', preflight, expiring.signal)
+      setTimeout(() => expiring.abort(new Error('TEST probe deadline')), 50)
+      await new Promise(resolve => setTimeout(resolve, 300))
+      const gate = releaseGate
+      releaseGate = undefined
+      await gate()
+      await fallback
+      expect(await queued).toBe(true)
+      expect(await leases()).toEqual({})
+    } finally {
+      await releaseGate?.().catch(() => undefined)
+      await rm(tempDir, { recursive: true, force: true })
+    }
+  }, 20_000)
+
+  test('a deadline that fires during a registry gate attempt does not start the strict release late', async () => {
+    const tempDir = await mkdtemp(path.join(os.tmpdir(), 'opencode-host-registry-'))
+    const registryPath = path.join(tempDir, 'host-registry.json')
+    const lease = {
+      teamId: 'team-a', laneId: 'exhaustion', memberName: 'alice', runId: 'run-1', sessionId: 'session-alice',
+    }
+    const leaseKey = 'team-a::exhaustion::alice'
+    const realLock = lockfile.lock
+    let releases = 0
+    const deadline = new AbortController()
+    const attempt = spyOn(lockfile, 'lock').mockImplementation(async (file, options) => {
+      const release = await realLock(file, options)
+      // The deadline fires while this acquisition is still in flight.
+      deadline.abort(new Error('TEST deadline during attempt'))
+      return async () => { releases += 1; await release() }
+    })
+    try {
+      await writeFile(registryPath, JSON.stringify({ schemaVersion: 1, hosts: { 'host-key': {
+        hostKey: 'host-key', profileRootKey: 'profile-root', projectPath: '/tmp/project',
+        projectBehaviorFingerprint: 'behavior-v1', baseUrl: 'http://127.0.0.1:43115', port: 43115,
+        pid: 43115, version: '1.4.0', resolvedConfigFingerprint: null, updatedAt: '2026-04-24T10:00:00.000Z',
+        leases: { [leaseKey]: { ...lease, leaseKey,
+          createdAt: '2026-04-24T10:00:00.000Z', updatedAt: '2026-04-24T10:00:00.000Z' } },
+      } } }), 'utf8')
+      const manager = new OpenCodeHostManager({
+        now: () => new Date('2026-04-24T10:01:00.000Z'),
+        persistentRegistryPath: registryPath,
+      })
+      await expect(manager.releaseHostLeaseStrict('host-key', lease, deadline.signal))
+        .rejects.toThrow('TEST deadline during attempt')
+      expect(releases).toBe(1)
+      const registry = JSON.parse(await readFile(registryPath, 'utf8')) as {
+        hosts: Record<string, { leases?: Record<string, unknown> }>
+      }
+      expect(Object.keys(registry.hosts['host-key']?.leases ?? {})).toEqual([leaseKey])
+    } finally {
+      attempt.mockRestore()
+      await rm(tempDir, { recursive: true, force: true })
+    }
+  })
+
   test('preserves concurrent lease updates across short-lived CLI processes', async () => {
     const tempDir = await mkdtemp(path.join(os.tmpdir(), 'opencode-host-registry-'))
     const registryPath = path.join(tempDir, 'host-registry.json')

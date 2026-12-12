@@ -848,7 +848,9 @@ export class OpenCodeSessionBridge {
   async releaseSession(
     record: Pick<OpenCodeSessionRecord,
       'teamId' | 'laneId' | 'memberName' | 'hostKey' | 'runId' | 'opencodeSessionId'>,
-    options: { strictLeaseRelease?: boolean } = {},
+    // The signal bounds only the wait for the shared registry gate; an acquired
+    // strict release always completes, so a timeout cannot race the lease write.
+    options: { strictLeaseRelease?: boolean; signal?: AbortSignal } = {},
   ): Promise<void> {
     const sessionKey = this.buildSessionKey(record)
     const retainedHostKey = this.retainedSessionHosts.get(sessionKey)
@@ -893,7 +895,7 @@ export class OpenCodeSessionBridge {
           return this.verifyOwnedOAuthNativeSessionSettled(owner, true)
         })
       }
-      const released = await this.hostManager.releaseHostLeaseStrict!(record.hostKey, leaseIdentity)
+      const released = await this.hostManager.releaseHostLeaseStrict!(record.hostKey, leaseIdentity, options.signal)
       if (!released) {
         throw new Error('OpenCode confirmed stop could not prove persistent lease release')
       }
@@ -907,6 +909,7 @@ export class OpenCodeSessionBridge {
     this.retainedSessionHosts.delete(sessionKey)
     await this.hostManager.releaseHost(retainedHostKey, {
       keepPersistentAlive: options.strictLeaseRelease === true,
+      ...(options.signal ? { signal: options.signal } : {}),
     })
   }
 

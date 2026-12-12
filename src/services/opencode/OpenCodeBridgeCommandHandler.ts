@@ -4725,7 +4725,7 @@ async function runStop(
             stopSignal,
           )
         } else {
-          await runStopPhase('opencode_stop_lease_release_failed', () => openCodeSessionBridge.releaseSession(record, { strictLeaseRelease: true }))
+          await runStopPhase('opencode_stop_lease_release_failed', () => openCodeSessionBridge.releaseSession(record, { strictLeaseRelease: true, signal: stopSignal }))
           terminal = await runStopPhase('opencode_stop_terminal_cas_failed', () => openCodeSessionStore.markStoppedIfSession(record))
         }
         if (!terminal) {
@@ -4876,7 +4876,7 @@ async function runStop(
         }
         // Once the atomic lease mutation starts, await it to completion. Racing an
         // uncancellable registry write could remove a lease after a timeout response.
-        await runStopPhase('opencode_stop_lease_release_failed', () => openCodeSessionBridge.releaseSession(record, { strictLeaseRelease: true }))
+        await runStopPhase('opencode_stop_lease_release_failed', () => openCodeSessionBridge.releaseSession(record, { strictLeaseRelease: true, signal: stopSignal }))
         const runtime = retained?.confirmedStopRuntime ?? record.stopAuthority?.runtime ?? createRuntimeSnapshot(snapshot)
         let terminal: OpenCodeSessionRecord | null
         try {

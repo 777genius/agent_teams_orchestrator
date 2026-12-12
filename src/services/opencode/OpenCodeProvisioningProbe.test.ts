@@ -563,13 +563,14 @@ describe('OpenCodeProvisioningProbe', () => {
   test.each(['operation-admission', 'configuration-abort'])('releases retained host and lease after %s rejects', async failure => {
     const controller = new AbortController()
     const releases: string[] = []
+    const releaseSignals: Array<AbortSignal | undefined> = []
     const probe = new OpenCodeProvisioningProbe({
       inventoryService: { probe: async () => inventory },
       hostManager: {
         ensureHost: async () => host,
         retainHostLease: async () => {},
-        releaseHostLease: async () => { releases.push('lease') },
-        releaseHost: async () => { releases.push('host') },
+        releaseHostLease: async (_hostKey, _lease, signal) => { releases.push('lease'); releaseSignals.push(signal) },
+        releaseHost: async (_hostKey, options) => { releases.push('host'); releaseSignals.push(options?.signal) },
         withHostOperation: async (_host, _owner, operation) => {
           if (failure === 'operation-admission') throw new Error('fixture operation rejected')
           return operation()
@@ -589,6 +590,10 @@ describe('OpenCodeProvisioningProbe', () => {
         remainingMs: () => 1000, throwIfExpired: () => {} },
     })).rejects.toThrow(failure === 'operation-admission' ? 'fixture operation rejected' : 'fixture configuration cancelled')
     expect(releases).toEqual(['lease', 'host'])
+    // Stop releases this authority under sibling gate contention; both registry
+    // waits must stay bound to the caller's phase deadline.
+    expect(releaseSignals).toHaveLength(2)
+    expect(releaseSignals.every(signal => signal === controller.signal)).toBe(true)
   })
 
   test('collects live host verification details', async () => {

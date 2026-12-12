@@ -86,13 +86,18 @@ const OPENTUI_TEMP_DYLIB_RE = /^\.b[0-9a-f]+-[0-9a-f]+\.dylib$/i
 export type OpenCodeHostLifetime = 'persistent' | 'process'
 
 
-const PERSISTENT_REGISTRY_LOCK_OPTIONS = {
-  retries: {
-    retries: 30,
-    minTimeout: 5,
-    maxTimeout: 100,
-  },
+const PERSISTENT_REGISTRY_LOCK_RETRIES = {
+  retries: 30,
+  minTimeout: 5,
+  maxTimeout: 100,
 }
+const PERSISTENT_REGISTRY_LOCK_OPTIONS = {
+  retries: PERSISTENT_REGISTRY_LOCK_RETRIES,
+}
+/** A caller deadline for the shared registry gate. With 'abort' the wait ends
+ * with the deadline's reason; release paths use 'fallback' and still get the
+ * bounded window afterwards. Without a signal the bounded window applies. */
+type PersistentRegistryGateWait = { signal?: AbortSignal; afterDeadline: 'abort' | 'fallback' }
 const PERSISTENT_HOST_STARTUP_LOCK_OPTIONS = {
   stale: 30_000,
   update: 5_000,
@@ -1040,14 +1045,73 @@ export class OpenCodeHostManager {
     return lockPath
   }
 
-  private async withPersistentRegistryLock<T>(operation: RegistryLockOperation, callback: () => Promise<T>, onCompromised?: (error: Error) => void): Promise<T> {
+  private async withPersistentRegistryLock<T>(
+    operation: RegistryLockOperation,
+    callback: () => Promise<T>,
+    options: { onCompromised?: (error: Error) => void; wait?: PersistentRegistryGateWait } = {},
+  ): Promise<T> {
     const lockPath = await this.ensurePersistentRegistryLockFile()
     if (!lockPath) {
       return callback()
     }
 
-    return withOpenCodeRegistryLockDiagnostics(operation, lockPath, () => lockfile.lock(lockPath,
-      onCompromised ? { ...PERSISTENT_REGISTRY_LOCK_OPTIONS, onCompromised } : PERSISTENT_REGISTRY_LOCK_OPTIONS), callback)
+    const lockOptions = options.onCompromised
+      ? { ...PERSISTENT_REGISTRY_LOCK_OPTIONS, onCompromised: options.onCompromised }
+      : PERSISTENT_REGISTRY_LOCK_OPTIONS
+    const wait = options.wait
+    return withOpenCodeRegistryLockDiagnostics(operation, lockPath, () => wait?.signal
+      ? this.acquireDeadlineBoundRegistryLock(lockPath, lockOptions, wait.signal, wait.afterDeadline)
+      : lockfile.lock(lockPath, lockOptions), callback)
+  }
+
+  // Holders keep this gate across host termination (reconcile/dispose), which
+  // takes most of a second per host and far longer on a loaded machine. Sibling
+  // lanes of one team stop concurrently, so the fixed fallback retry window turns
+  // ordinary queueing into a failed Stop. Like the host startup gate, a caller
+  // with a deadline queues for contention within that deadline instead. Other
+  // lock errors keep the fallback attempt count. Only the wait is bound: once
+  // acquired, the callback always runs to completion, as it does without one.
+  private async acquireDeadlineBoundRegistryLock(
+    lockPath: string,
+    lockOptions: typeof PERSISTENT_REGISTRY_LOCK_OPTIONS & { onCompromised?: (error: Error) => void },
+    signal: AbortSignal,
+    afterDeadline: PersistentRegistryGateWait['afterDeadline'],
+  ): Promise<() => Promise<void>> {
+    // Release paths must never do worse than a caller without a deadline: once
+    // the deadline is gone they still get the unchanged bounded window.
+    const expired = () => afterDeadline === 'fallback'
+      ? lockfile.lock(lockPath, lockOptions)
+      : throwOpenCodeAbortReason(signal)
+    let retryDelayMs = PERSISTENT_REGISTRY_LOCK_RETRIES.minTimeout
+    let otherFailures = 0
+    for (;;) {
+      if (signal.aborted) return expired()
+      let release: (() => Promise<void>) | null = null
+      try {
+        release = await lockfile.lock(lockPath, { ...lockOptions, retries: 0 })
+      } catch (error) {
+        const code = error && typeof error === 'object' && 'code' in error
+          ? (error as { code?: unknown }).code
+          : undefined
+        if (code !== 'ELOCKED' && ++otherFailures > PERSISTENT_REGISTRY_LOCK_RETRIES.retries) throw error
+      }
+      if (release) {
+        // A deadline that fired while this attempt was in flight must not start
+        // the callback late; nothing has run under the gate yet.
+        if (signal.aborted && afterDeadline === 'abort') {
+          await release().catch(() => undefined)
+          throwOpenCodeAbortReason(signal)
+        }
+        return release
+      }
+      try {
+        await waitForOpenCodeAbortableDelay(retryDelayMs, signal)
+      } catch (error) {
+        if (!signal.aborted) throw error
+        return expired()
+      }
+      retryDelayMs = Math.min(PERSISTENT_REGISTRY_LOCK_RETRIES.maxTimeout, retryDelayMs * 2)
+    }
   }
 
   private async withPersistentHostStartupLock<T>(
@@ -1225,7 +1289,8 @@ export class OpenCodeHostManager {
       }
       return { record, lease }
     }
-    const snapshot = await this.withPersistentRegistryLock('endpoint_snapshot', readQualifiedOwner)
+    const snapshot = await this.withPersistentRegistryLock('endpoint_snapshot', readQualifiedOwner,
+      { wait: { signal: abortSignal, afterDeadline: 'abort' } })
     if (this.usesNativeCustody) await this.recoverRecordCustody(snapshot.record)
     // OS inspection can take seconds. It must not hold the shared registry gate
     // while independent members are retaining or releasing their exact leases.
@@ -1249,7 +1314,7 @@ export class OpenCodeHostManager {
       }
       if (abortSignal?.aborted) throwOpenCodeAbortReason(abortSignal)
       return inheritNativeRequestOwner({ baseUrl: current.record.baseUrl, pid: current.record.pid }, snapshot.record)
-    })
+    }, { wait: { signal: abortSignal, afterDeadline: 'abort' } })
   }
 
   /** Cold OAuth probe continuation re-admits an exact existing registry authority.
@@ -1324,7 +1389,7 @@ export class OpenCodeHostManager {
           native: this.deps.cursorAgentNativePorts,
         }, result)
         guard()
-      }, error => { compromised = error })
+      }, { onCompromised: error => { compromised = error } })
     } catch (error) {
       result.status = 'incomplete'
       result.diagnostics.push(error instanceof Error ? error.message : String(error))
@@ -1403,7 +1468,7 @@ export class OpenCodeHostManager {
     }
   }
 
-  async retainHostLease(hostKey: string, input: OpenCodeHostLeaseInput): Promise<void> {
+  async retainHostLease(hostKey: string, input: OpenCodeHostLeaseInput, abortSignal?: AbortSignal): Promise<void> {
     if (this.hosts.get(hostKey)?.lifetime === 'process') return
     const registryPath = this.persistentRegistryPath
     if (!registryPath) throw new Error('OpenCode persistent lease registry is unavailable')
@@ -1455,21 +1520,23 @@ export class OpenCodeHostManager {
       registry.hosts[hostKey] = updated
       await this.writePersistentRegistryUnlocked(registry)
       await this.syncHostAttributionRecord(updated, leases)
-    })
+    }, { wait: { signal: abortSignal, afterDeadline: 'abort' } })
   }
 
-  async releaseHostLease(hostKey: string, input: OpenCodeHostLeaseInput): Promise<void> {
-    await this.releaseHostLeaseExact(hostKey, input, false)
+  async releaseHostLease(hostKey: string, input: OpenCodeHostLeaseInput, signal?: AbortSignal): Promise<void> {
+    await this.releaseHostLeaseExact(hostKey, input, false, { signal, afterDeadline: 'fallback' })
   }
 
-  async releaseHostLeaseStrict(hostKey: string, input: OpenCodeHostLeaseInput): Promise<boolean> {
-    return this.releaseHostLeaseExact(hostKey, input, true)
+  /** The strict release is a Stop effect: its gate wait ends at the deadline. */
+  async releaseHostLeaseStrict(hostKey: string, input: OpenCodeHostLeaseInput, abortSignal?: AbortSignal): Promise<boolean> {
+    return this.releaseHostLeaseExact(hostKey, input, true, { signal: abortSignal, afterDeadline: 'abort' })
   }
 
   private async releaseHostLeaseExact(
     hostKey: string,
     input: OpenCodeHostLeaseInput,
     strict: boolean,
+    wait?: PersistentRegistryGateWait,
   ): Promise<boolean> {
     const registryPath = this.persistentRegistryPath
     if (!registryPath) {
@@ -1512,7 +1579,7 @@ export class OpenCodeHostManager {
       // retires its records, and even that keeps them while such a tree lives.
       await this.syncHostAttributionRecord(updated, leases)
       return true
-    })
+    }, { wait })
   }
 
   private async checkHealthyHostOnce(baseUrl: string, budget?: OpenCodeStartupCleanupBudget, owner?: object): Promise<{ version: string | null } | null> {
@@ -2025,7 +2092,7 @@ export class OpenCodeHostManager {
           await writeJsonFileAtomic(registryPath, registry, { indent: 2 })
         }
         return result
-      })
+      }, { wait: { signal, afterDeadline: 'abort' } })
     }, signal)
   }
 
@@ -2138,7 +2205,8 @@ export class OpenCodeHostManager {
     if (params.abortSignal?.aborted) {
       throwOpenCodeAbortReason(params.abortSignal)
     }
-    await observeNativeStartup(params.startupObserver, 'registry-read', () => this.withPersistentRegistryLock('ensure_read', async () => { await this.readPersistentRegistryUnlocked() }))
+    await observeNativeStartup(params.startupObserver, 'registry-read', () => this.withPersistentRegistryLock('ensure_read',
+      async () => { await this.readPersistentRegistryUnlocked() }, { wait: { signal: params.abortSignal, afterDeadline: 'abort' } }))
     const profile = params.preparedProfile ?? await raceOpenCodeAbortSignal(
       this.prepareProfile(params.projectPath, {
         ...params.profileOptions,
@@ -3024,9 +3092,10 @@ export class OpenCodeHostManager {
 
   async releaseHost(
     hostKey: string,
-    options: { keepPersistentAlive?: boolean } = {},
+    options: { keepPersistentAlive?: boolean; signal?: AbortSignal } = {},
   ): Promise<void> {
-    await this.withPersistentRegistryLock('release_read', async () => { await this.readPersistentRegistryUnlocked() })
+    await this.withPersistentRegistryLock('release_read', async () => { await this.readPersistentRegistryUnlocked() },
+      { wait: { signal: options.signal, afterDeadline: 'fallback' } })
     const entry = this.hosts.get(hostKey)
     if (!entry) {
       return
