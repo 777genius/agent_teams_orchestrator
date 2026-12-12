@@ -1086,13 +1086,23 @@ export class OpenCodeHostManager {
     let otherFailures = 0
     for (;;) {
       if (signal.aborted) return expired()
+      let release: (() => Promise<void>) | null = null
       try {
-        return await lockfile.lock(lockPath, { ...lockOptions, retries: 0 })
+        release = await lockfile.lock(lockPath, { ...lockOptions, retries: 0 })
       } catch (error) {
         const code = error && typeof error === 'object' && 'code' in error
           ? (error as { code?: unknown }).code
           : undefined
         if (code !== 'ELOCKED' && ++otherFailures > PERSISTENT_REGISTRY_LOCK_RETRIES.retries) throw error
+      }
+      if (release) {
+        // A deadline that fired while this attempt was in flight must not start
+        // the callback late; nothing has run under the gate yet.
+        if (signal.aborted && afterDeadline === 'abort') {
+          await release().catch(() => undefined)
+          throwOpenCodeAbortReason(signal)
+        }
+        return release
       }
       try {
         await waitForOpenCodeAbortableDelay(retryDelayMs, signal)
