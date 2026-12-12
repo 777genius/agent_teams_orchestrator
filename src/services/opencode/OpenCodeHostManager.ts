@@ -68,6 +68,8 @@ const OPEN_CODE_HOST_HEALTH_TIMEOUT_MS = OPEN_CODE_LOADING_TIMEOUT_MS
 const OPEN_CODE_HOST_HEALTH_TIMEOUT_MAX_MS = OPEN_CODE_LOADING_TIMEOUT_MS
 const OPEN_CODE_HOST_HEALTH_POLL_MS = 250
 const OPEN_CODE_HOST_HEALTH_REQUEST_TIMEOUT_MS = 1_000
+/** Health requests an existing-only retention may make within its caller's deadline. */
+const OPEN_CODE_EXISTING_HOST_HEALTH_ATTEMPTS = 3
 const OPEN_CODE_RESOLVED_CONFIG_FINGERPRINT_REQUEST_TIMEOUT_MS = 2_500
 const OPEN_CODE_HOST_DISPOSE_TIMEOUT_MS = 2_000
 const OPEN_CODE_HOST_LEASE_REFRESH_INTERVAL_MS = 60_000
@@ -2077,7 +2079,20 @@ export class OpenCodeHostManager {
       if (before.state !== 'confirmed' || before.startedAtMs !== record.processStartedAtMs) {
         throw new Error('OpenCode existing host process identity is unavailable or changed')
       }
-      const health = await raceOpenCodeAbortSignal(this.checkHealthyHostOnce(record.baseUrl, undefined, record), abortSignal)
+      const probeHealth = () => raceOpenCodeAbortSignal(this.checkHealthyHostOnce(record.baseUrl, undefined, record), abortSignal)
+      let health = await probeHealth()
+      // One bounded health request is easy to miss on a loaded machine, for
+      // example while sibling lanes terminate their hosts. A caller with a
+      // deadline re-probes the same pinned process a few times within that
+      // deadline. A gone or replaced process still fails at once, and the
+      // final identity check below always follows the last probe.
+      for (let attempt = 1; !health && abortSignal && attempt < OPEN_CODE_EXISTING_HOST_HEALTH_ATTEMPTS; attempt += 1) {
+        const between = await raceOpenCodeAbortSignal(this.inspectPersistentHostProcessIdentity(record), abortSignal)
+        await throwIfProvablyGone(between.state)
+        if (between.state !== 'confirmed' || between.startedAtMs !== record.processStartedAtMs) break
+        await waitForOpenCodeAbortableDelay(OPEN_CODE_HOST_HEALTH_POLL_MS, abortSignal)
+        health = await probeHealth()
+      }
       const after = await raceOpenCodeAbortSignal(this.inspectPersistentHostProcessIdentity(record), abortSignal)
       await throwIfProvablyGone(after.state)
       if (!health || after.state !== 'confirmed' || after.startedAtMs !== record.processStartedAtMs) {
