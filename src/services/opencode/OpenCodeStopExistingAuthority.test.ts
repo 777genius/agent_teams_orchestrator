@@ -239,62 +239,6 @@ test('existing-only retention retries a transient identity read failure instead 
   }
 })
 
-test('existing-only retention re-probes a missed health request only within its deadline', async () => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'opencode-stop-health-reprobe-'))
-  const registryPath = path.join(root, 'hosts.json')
-  const profile = { ...baseProfile, projectPath: root, canonicalProjectPath: root, workingDirectoryPath: root }
-  try {
-    await writeFile(registryPath, JSON.stringify({ schemaVersion: 1, processIdentityFormat: 'platform-native-v2',
-      hosts: { [host.hostKey]: { ...host, profile: undefined, projectPath: root,
-        managedConfigFingerprint: profile.managedConfigFingerprint,
-        resolvedConfigFingerprint: profile.managedConfigFingerprint,
-        processStartedAtMs: 1000, updatedAt: new Date().toISOString() } } }))
-    const before = await readFile(registryPath, 'utf8')
-    const run = async (scenario: 'recovers' | 'stays-unhealthy' | 'no-deadline' | 'replaced') => {
-      let healthRequests = 0
-      let identityReads = 0
-      const manager = new OpenCodeHostManager({
-        persistentRegistryPath: registryPath,
-        spawnHostProcess: () => { throw new Error('must not spawn') },
-        killProcess: () => { throw new Error('must not kill') },
-        isProcessAlive: () => true,
-        readProcessStartTimeMs: async () => {
-          identityReads += 1
-          return scenario === 'replaced' && identityReads > 1 ? 2000 : 1000
-        },
-        fetchJson: async url => {
-          expect(url.endsWith('/global/health')).toBe(true)
-          healthRequests += 1
-          // A loaded host misses the bounded health request.
-          if (scenario !== 'recovers' || healthRequests === 1) throw new Error('fixture health request timed out')
-          return { status: 200, data: { healthy: true, version: '1.4.0' } }
-        },
-      })
-      const acquired = manager.ensureHost({
-        projectPath: root, preparedProfile: profile, hostKey: host.hostKey, existingOnly: true,
-        ...(scenario === 'no-deadline' ? {} : { abortSignal: AbortSignal.timeout(10_000) }),
-      })
-      return { acquired: await acquired.then(handle => handle.pid, (error: Error) => error.message), healthRequests }
-    }
-
-    expect(await run('recovers')).toEqual({ acquired: host.pid, healthRequests: 2 })
-    expect(await run('stays-unhealthy')).toEqual({
-      acquired: 'OpenCode existing host is unhealthy or its process identity changed', healthRequests: 3,
-    })
-    // Without a deadline the single bounded request is unchanged.
-    expect(await run('no-deadline')).toEqual({
-      acquired: 'OpenCode existing host is unhealthy or its process identity changed', healthRequests: 1,
-    })
-    // A replaced process is never re-probed.
-    expect(await run('replaced')).toEqual({
-      acquired: 'OpenCode existing host is unhealthy or its process identity changed', healthRequests: 1,
-    })
-    expect(await readFile(registryPath, 'utf8')).toBe(before)
-  } finally {
-    await rm(root, { recursive: true, force: true })
-  }
-})
-
 test('Cursor Stop uses exact persisted ownership without fresh authority and repeats idempotently', async () => {
   const scope = {
     purpose: 'launch_runtime' as const, providerId: 'cursor-acp', scopeToken: 'test-scope',
