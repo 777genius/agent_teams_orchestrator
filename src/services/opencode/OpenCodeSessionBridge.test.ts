@@ -1147,12 +1147,13 @@ describe('OpenCodeSessionBridge', () => {
   })
 
   test('strict release keeps a retained persistent host alive for lease-aware reconciliation', async () => {
-    const releaseOptions: Array<{ keepPersistentAlive?: boolean }> = []
+    const releaseOptions: Array<{ keepPersistentAlive?: boolean; signal?: AbortSignal }> = []
+    const leaseSignals: Array<AbortSignal | undefined> = []
     const bridge = new OpenCodeSessionBridge({
       hostManager: {
         ensureHost: async () => { throw new Error('release must not start a host') },
         releaseHost: async (_hostKey, options) => { releaseOptions.push(options) },
-        releaseHostLeaseStrict: async () => true,
+        releaseHostLeaseStrict: async (_hostKey, _lease, signal) => { leaseSignals.push(signal); return true },
       },
     })
     const record = buildRecord({ runId: 'run-1' })
@@ -1161,9 +1162,14 @@ describe('OpenCodeSessionBridge', () => {
     }).retainedSessionHosts
     retained.set('team-a::primary::alice', record.hostKey)
 
-    await bridge.releaseSession(record, { strictLeaseRelease: true })
+    const stop = new AbortController()
+    await bridge.releaseSession(record, { strictLeaseRelease: true, signal: stop.signal })
 
-    expect(releaseOptions).toEqual([{ keepPersistentAlive: true }])
+    expect(releaseOptions).toEqual([{ keepPersistentAlive: true, signal: stop.signal }])
+    // The Stop deadline bounds the shared registry gate waits of the release.
+    expect(releaseOptions[0]?.signal).toBe(stop.signal)
+    expect(leaseSignals).toHaveLength(1)
+    expect(leaseSignals[0]).toBe(stop.signal)
   })
 
   test('restores the exact persistent lease for stop CAS compensation', async () => {

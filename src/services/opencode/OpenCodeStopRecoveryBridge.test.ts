@@ -255,7 +255,7 @@ test('retirement after lease release and before terminal CAS retains false acros
   expect(await store.get(record.teamId, record.laneId!, record.memberName)).toEqual(retired)
   expect(abort).toHaveBeenCalledTimes(1)
   expect(release).toHaveBeenCalledTimes(1)
-  expect(release).toHaveBeenCalledWith(record, { strictLeaseRelease: true })
+  expect(release).toHaveBeenCalledWith(record, { strictLeaseRelease: true, signal: expect.any(AbortSignal) })
   expect(terminalCas).toHaveBeenCalledTimes(1)
   expect(restore).not.toHaveBeenCalled()
 })

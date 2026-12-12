@@ -274,9 +274,15 @@ export class OpenCodeProvisioningProbe {
         return
       }
       released = true
-      await hostManager.releaseHostLease?.(host.hostKey, preflightLease).catch(() => undefined)
+      // Stop releases this authority while sibling lanes hold the registry gate
+      // for their host cleanup. The phase deadline lets the release queue there;
+      // after it the release still gets the gate's usual bounded window.
+      const signal = options.phaseContext?.signal
+      await hostManager.releaseHostLease?.(host.hostKey, preflightLease, signal).catch(() => undefined)
       if (options.disposeHostOnRelease !== false) {
-        await hostManager.releaseHost(host.hostKey, { keepPersistentAlive: keepAlive || Boolean(options.existingHostKey) })
+        await hostManager.releaseHost(host.hostKey, {
+          keepPersistentAlive: keepAlive || Boolean(options.existingHostKey), signal,
+        })
       }
     }
     try {
@@ -312,7 +318,7 @@ export class OpenCodeProvisioningProbe {
         throwOpenCodeAbortReason(options.phaseContext.signal)
       }
       options.phaseContext?.reportProvisioningStage?.('retain_lease')
-      await hostManager.retainHostLease?.(host.hostKey, preflightLease)
+      await hostManager.retainHostLease?.(host.hostKey, preflightLease, options.phaseContext?.signal)
     } catch (error) {
       // A failed durable admission must not leak the reference ensureHost acquired.
       if (host && !released) {
