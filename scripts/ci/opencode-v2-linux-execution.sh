@@ -87,4 +87,40 @@ for version in $versions; do
   find "$w/home" -path '*provider-diagnostics*' -name '*.json' -exec cat {} \; 2>/dev/null || true
   echo "::endgroup::"
 done
+
+# Issue 1420: the 2.6.7 Linux CLI exceeds the former 256 MiB limit. Exercise
+# the release-layout runtime with both a direct binary and a transparent wrapper.
+w="$OUT/TEST-v2-large-wrapper"
+mkdir -p "$w/home" "$w/project" "$w/bin"
+npm install --prefix "$w/oc" --ignore-scripts --no-audit --no-fund '@opencode/cli-linux-x64@2.6.7' >/dev/null
+oc="$w/oc/node_modules/@opencode/cli-linux-x64/bin/opencode"
+[ "$(stat -c %s "$oc")" -gt 268435456 ] || { echo 'expected CLI larger than 256 MiB'; exit 1; }
+"$oc" --version
+printf '#!/bin/sh\nexec "%s" "$@"\n' "$oc" > "$w/bin/opencode"
+chmod +x "$w/bin/opencode"
+git -C "$w/project" init -q
+for selected in "$oc" "$w/bin/opencode"; do
+  name=direct
+  [ "$selected" = "$oc" ] || name=wrapper
+  set +e
+  env -i PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 HOME="$w/home" TMPDIR="$w/home" \
+    XDG_CONFIG_HOME="$w/home/.config" XDG_DATA_HOME="$w/home/.local/share" \
+    XDG_CACHE_HOME="$w/home/.cache" XDG_STATE_HOME="$w/home/.local/state" \
+    CLAUDE_MULTIMODEL_OPENCODE_BIN_PATH="$selected" \
+    CLAUDE_MULTIMODEL_OPENCODE_V2_SUPPORT_ROOT="$support_cache" \
+    "$runtime/claude-multimodel" runtime providers models --runtime opencode --provider opencode \
+      --project-path "$w/project" --limit 5 --json >"$w/$name.json" 2>"$w/$name.stderr"
+  code=$?
+  set -e
+  if [ "$code" -eq 0 ] && node -e '
+    const result = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"))
+    process.exit(!result.error && Array.isArray(result.models?.models) ? 0 : 1)
+  ' "$w/$name.json"; then
+    echo "V2 2.6.7 $name: catalog server started"
+  else
+    echo "::error::V2 2.6.7 $name catalog read failed (exit $code)"
+    tail -20 "$w/$name.stderr" || true
+    failed=1
+  fi
+done
 exit "$failed"

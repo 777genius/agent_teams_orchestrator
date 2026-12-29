@@ -6,6 +6,7 @@ import { classifyOpenCodeReadGeneration, type OpenCodeReadGeneration } from './O
 import { resolveOpenCodeV2EngineVersion, openCodeV2Dialect, type OpenCodeV2Dialect, type OpenCodeV2Pin } from './OpenCodeV2Registry.js'
 import { createOpenCodeVersionReadRoots } from '../profile/OpenCodeV2ManagedConfig.js'
 import { readOpenCodeOwnedVersion } from './OpenCodeVersionProbe.js'
+import { resolveOpenCodeLinuxWrapper } from './OpenCodeLinuxWrapper.js'
 
 export type OpenCodeV2NativeIdentity = {
   generation: 'v2'; version: OpenCodeV2Pin
@@ -112,7 +113,7 @@ export async function inspectOpenCodeReadSelection(signal?: AbortSignal, onAcqui
   if (!selected) return { path: null, policy: { generation: 'unsupported', version: null }, native: null, fingerprint: null }
   onAcquisitionStarted?.()
   signal?.throwIfAborted()
-  const executablePath = await filesystem.realpath(selected)
+  const executablePath = await resolveOpenCodeLinuxWrapper(await filesystem.realpath(selected))
   signal?.throwIfAborted()
   const executableSha256 = await hashOpenCodeNativeExecutable(executablePath, signal)
   signal?.throwIfAborted()
