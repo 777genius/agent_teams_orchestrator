@@ -1,4 +1,5 @@
 import { expect, mock, test } from 'bun:test'
+import { createHash } from 'node:crypto'
 import { chmod, mkdtemp, mkdir, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -66,9 +67,10 @@ test.skipIf(process.platform !== 'linux')('identity admission binds to the nativ
     await writeFile(wrapper, `#!/bin/sh\nexec ${target} "$@"\n`); await chmod(wrapper, 0o700)
     process.env.CLAUDE_MULTIMODEL_OPENCODE_BIN_PATH = wrapper
     const probed: string[] = []
+    let version = 'opencode v2.6.7\n'
     mock.module(import.meta.resolve('./OpenCodeVersionProbe.ts'), () => ({
       readOpenCodeOwnedVersion: async (file: string, roots: { remove(): Promise<void> }) => {
-        probed.push(file); await roots.remove(); return 'opencode v2.6.7\n'
+        probed.push(file); await roots.remove(); return version
       },
     }))
     const { inspectOpenCodeReadSelection } = await import('./OpenCodeNativeIdentity.js')
@@ -77,6 +79,16 @@ test.skipIf(process.platform !== 'linux')('identity admission binds to the nativ
     expect(identity.native?.executablePath).toBe(target)
     expect(identity.native?.version).toBe('2.6.7')
     expect(probed).toEqual([target])
+    version = '1.18.34\n'
+    const v1 = await inspectOpenCodeReadSelection()
+    expect(v1.path).toBe(wrapper)
+    const { resolveOpenCodeBinaryPath } = await import('../OpenCodeBinaryResolver.js')
+    expect(v1.path).toBe(await realpath((await resolveOpenCodeBinaryPath())!))
+    expect(v1.native).toBeNull()
+    expect(v1.policy).toEqual({ generation: 'v1', version: '1.18.34' })
+    expect(v1.fingerprint).toBe(createHash('sha256').update(Buffer.from(await Bun.file(wrapper).arrayBuffer())).digest('hex'))
+    expect(probed.slice(-2)).toEqual([target, wrapper])
+    version = 'opencode v2.6.7\n'
     await writeFile(wrapper, `#!/bin/sh\nexec ${target} --extra "$@"\n`)
     await expect(inspectOpenCodeReadSelection()).rejects.toThrow('identity_mismatch')
     expect(probed.at(-1)).toBe(wrapper)
