@@ -7,8 +7,8 @@ import { resolveOpenCodeLinuxWrapper } from './OpenCodeLinuxWrapper.js'
 test('resolves only transparent Linux wrappers and keeps their native target', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'TEST-opencode-wrapper-'))
   try {
-    const bin = path.join(root, 'bin'), lib = path.join(root, 'lib')
-    await mkdir(bin); await mkdir(lib)
+    const bin = path.join(root, 'bin'), lib = path.join(root, 'node_modules', '@opencode', 'cli-linux-x64', 'bin')
+    await mkdir(bin); await mkdir(lib, { recursive: true })
     const wrapper = path.join(bin, 'opencode'), target = path.join(lib, 'opencode')
     await writeFile(target, Buffer.from('7f454c46', 'hex'))
     for (const content of [

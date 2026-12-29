@@ -119,6 +119,7 @@ for selected in "$oc" "$w/bin/opencode"; do
     echo "V2 2.6.7 $name: catalog server started"
   else
     echo "::error::V2 2.6.7 $name catalog read failed (exit $code)"
+    node -e 'try { const r = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")); console.log(JSON.stringify({error: r.error ?? null})) } catch { console.log("catalog response unavailable") }' "$w/$name.json"
     tail -20 "$w/$name.stderr" || true
     failed=1
   fi

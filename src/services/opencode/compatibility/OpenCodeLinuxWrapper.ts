@@ -16,7 +16,7 @@ export async function resolveOpenCodeLinuxWrapper(
     if (bytesRead !== before.size || after.size !== before.size || after.mtimeMs !== before.mtimeMs ||
         after.ino !== before.ino || after.dev !== before.dev) throw new Error('identity_mismatch')
     const text = bytes.subarray(0, bytesRead).toString('utf8')
-    const match = /^#![ \t]*\/bin\/(?:sh|bash)[ \t]*\r?\n[ \t]*exec[ \t]+(?:"(\/[a-zA-Z0-9_./+-]+)"|(\/[a-zA-Z0-9_./+-]+))[ \t]+"\$@"[ \t]*(?:\r?\n)?$/.exec(text)
+    const match = /^#![ \t]*\/bin\/(?:sh|bash)[ \t]*\r?\n[ \t]*exec[ \t]+(?:"(\/[a-zA-Z0-9_./+@-]+)"|(\/[a-zA-Z0-9_./+@-]+))[ \t]+"\$@"[ \t]*(?:\r?\n)?$/.exec(text)
     const target = match?.[1] ?? match?.[2]
     if (!target || path.basename(target) !== 'opencode') return selected
     const resolved = await realpath(target)
