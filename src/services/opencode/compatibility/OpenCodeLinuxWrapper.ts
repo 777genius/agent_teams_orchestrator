@@ -1,12 +1,13 @@
 import { open, realpath } from 'node:fs/promises'
 import path from 'node:path'
 
-/** Resolve only a transparent shell exec wrapper. Never execute or interpret shell code. */
+/** Resolve a transparent Linux shell exec wrapper to its target; other inputs stay unchanged.
+ * The platform defaults to the current process. Shell code is never interpreted or executed. */
 export async function resolveOpenCodeLinuxWrapper(
   selected: string, platform: NodeJS.Platform = process.platform,
 ): Promise<string> {
   if (platform !== 'linux') return selected
-  const handle = await open(selected, 'r')
+  const handle = await open(selected, 'r').catch(() => { throw new Error('identity_mismatch') })
   try {
     const before = await handle.stat()
     if (!before.isFile() || before.size > 4096) return selected
@@ -23,5 +24,7 @@ export async function resolveOpenCodeLinuxWrapper(
     try { resolved = await realpath(target) } catch { throw new Error('identity_mismatch') }
     if (resolved === selected) throw new Error('identity_mismatch')
     return resolved
+  } catch {
+    throw new Error('identity_mismatch')
   } finally { await handle.close() }
 }
