@@ -19,7 +19,8 @@ export async function resolveOpenCodeLinuxWrapper(
     const match = /^#![ \t]*\/bin\/(?:sh|bash)[ \t]*\r?\n[ \t]*exec[ \t]+(?:"(\/[a-zA-Z0-9_./+@-]+)"|(\/[a-zA-Z0-9_./+@-]+))[ \t]+"\$@"[ \t]*(?:\r?\n)?$/.exec(text)
     const target = match?.[1] ?? match?.[2]
     if (!target || path.basename(target) !== 'opencode') return selected
-    const resolved = await realpath(target)
+    let resolved: string
+    try { resolved = await realpath(target) } catch { throw new Error('identity_mismatch') }
     if (resolved === selected) throw new Error('identity_mismatch')
     return resolved
   } finally { await handle.close() }

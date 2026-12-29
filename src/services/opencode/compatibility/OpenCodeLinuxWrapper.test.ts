@@ -56,6 +56,15 @@ test('rejects a transparent wrapper that points back to itself', async () => {
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 
+test('rejects a transparent wrapper with a missing target as an identity mismatch', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'TEST-opencode-wrapper-missing-'))
+  try {
+    const wrapper = path.join(root, 'opencode')
+    await writeFile(wrapper, `#!/bin/sh\nexec ${root}/missing/opencode "$@"\n`)
+    await expect(resolveOpenCodeLinuxWrapper(wrapper, 'linux')).rejects.toThrow('identity_mismatch')
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
 test.skipIf(process.platform !== 'linux')('identity admission binds to the native target, never the wrapper', async () => {
   const root = await realpath(await mkdtemp(path.join(tmpdir(), 'TEST-opencode-wrapper-identity-')))
   const previous = process.env.CLAUDE_MULTIMODEL_OPENCODE_BIN_PATH
