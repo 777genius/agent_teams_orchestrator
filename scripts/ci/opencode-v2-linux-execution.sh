@@ -113,8 +113,10 @@ for selected in "$oc" "$w/bin/opencode"; do
   code=$?
   set -e
   if [ "$code" -eq 0 ] && node -e '
-    const result = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"))
-    process.exit(!result.error && Array.isArray(result.models?.models) ? 0 : 1)
+    const result = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")), view = result.models
+    console.log(JSON.stringify({ error: result.error ?? null, totalCount: view?.totalCount ?? null,
+      returnedCount: view?.returnedCount ?? null }))
+    process.exit(!result.error && view?.totalCount > 0 && Array.isArray(view.models) && view.models.length > 0 ? 0 : 1)
   ' "$w/$name.json"; then
     echo "V2 2.6.7 $name: catalog server started"
   else
