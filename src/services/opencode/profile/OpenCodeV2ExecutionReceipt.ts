@@ -1,4 +1,5 @@
 import { openCodeV2EngineVersion } from '../compatibility/OpenCodeV2Registry.js'
+import { OPEN_CODE_NATIVE_EXECUTABLE_MAX_BYTES } from '../compatibility/OpenCodeNativeFileLimits.js'
 import { openCodeV2Dialect } from '../compatibility/OpenCodeV2Registry.js'
 import { collectOpenCodeV2GraphFiles, resolveOpenCodeV2ReceiptPackageRoot } from '../host/OpenCodeV2GraphFiles.js'
 export { resolveOpenCodeV2ReceiptPackageRoot } from '../host/OpenCodeV2GraphFiles.js'
@@ -31,7 +32,8 @@ async function inspectOpenCodeV2WindowsPeExecutable(file: string, expectedName: 
   try {
     const before = await handle.stat()
     executionAssert(before.dev === leaf.dev && before.ino === leaf.ino && before.isFile() &&
-      before.size > 0 && before.size <= 256 * 1024 * 1024, invalid)
+      before.size > 0 && before.size <= (failure === 'native_selection_changed'
+        ? OPEN_CODE_NATIVE_EXECUTABLE_MAX_BYTES : 256 * 1024 * 1024), invalid)
     const captured = Buffer.alloc(Math.min(before.size, 1024 * 1024))
     const chunk = Buffer.alloc(64 * 1024), hash = createHash('sha256')
     for (let offset = 0; offset < before.size;) {
