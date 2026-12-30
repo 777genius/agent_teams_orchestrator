@@ -104,9 +104,13 @@ test.skipIf(process.platform !== 'darwin')('refuses a named ACL granting a forei
 test.skipIf(process.platform !== 'win32')('refuses a Windows ACL granting Everyone access to the key', async () => {
   const f = await fixture()
   try {
-    await captureOpenCodeLocalCredentialFile(f.input)
+    const captured = await captureOpenCodeLocalCredentialFile(f.input)
     const icacls = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'icacls.exe')
     execFileSync(icacls, [f.file, '/grant', '*S-1-1-0:(R)'], { windowsHide: true, stdio: 'ignore' })
+    await expect(captured.readKey()).rejects.toThrow()
     await expect(captureOpenCodeLocalCredentialFile(f.input)).rejects.toThrow()
+    execFileSync(icacls, [f.file, '/remove:g', '*S-1-1-0'], { windowsHide: true, stdio: 'ignore' })
+    await expect(captured.readKey()).rejects.toThrow()
+    expect(await (await captureOpenCodeLocalCredentialFile(f.input)).readKey()).toBe(f.key)
   } finally { await rm(f.root, { recursive: true, force: true }) }
 })
