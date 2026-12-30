@@ -1,3 +1,4 @@
+import { buildOpenCodeMessagePageCursor } from './OpenCodeMessagePageCursor.js'
 import { inheritNativeRequestOwner } from './native/OpenCodeNativeCustody.js'
 import { readOpenCodeV1TerminalTranscript } from './OpenCodeV1TerminalTranscriptReader.js'
 import { OpenCodeAuthorityVetoError } from './OpenCodeAuthorityStoreRead.js'
@@ -397,6 +398,7 @@ function delayMs(ms: number): Promise<void> {
 }
 
 const OPENCODE_PROMPT_MESSAGE_ID_RECENT_LIMIT = 50
+const OPENCODE_BOUNDED_HISTORY_MAX_PAGES = 4
 const OPENCODE_PROMPT_MESSAGE_ID_MAX_ATTEMPTS = 16
 const OPENCODE_CREATE_SESSION_TRANSIENT_RETRY_DELAYS_MS = [150, 500]
 
@@ -2433,6 +2435,20 @@ export class OpenCodeSessionBridge {
       const limit = boundedReconciliation ? Math.min(50, Math.max(1, options.limit ?? 50)) : options.limit
       let messages = await client.getSessionMessages(targetSessionId, limit)
       assertCallerActive()
+      let pages = 1
+      let reachedSessionStart = typeof limit !== 'number' || messages.length < limit
+      const hasMessage = (id: string) => messages.some(message => getMessageId(message) === id)
+      const loadOlderPage = async () => {
+        const before = buildOpenCodeMessagePageCursor(messages[0])
+        if (!before || typeof limit !== 'number') throw new Error('Missing native cursor pagination boundary')
+        const older = await client.getSessionMessages(targetSessionId, limit, before)
+        assertCallerActive()
+        const seen = new Set(messages.map(getMessageId))
+        if (older.some(message => !getMessageId(message) || seen.has(getMessageId(message)))) throw new Error('Conflicting native cursor pagination boundary')
+        messages = [...older, ...messages]
+        reachedSessionStart = older.length < limit
+        pages++
+      }
       if (
         typeof limit === 'number'
         && activeRecord.lastCanonicalCursor
@@ -2443,20 +2459,22 @@ export class OpenCodeSessionBridge {
         )
         options.signal?.throwIfAborted()
         if (boundedReconciliation) {
-          const seen = new Set(messages.map(getMessageId))
-          for (let page = 1; !seen.has(activeRecord.lastCanonicalCursor); page++) {
-            if (messages.length < limit || page >= 4) throw new Error('Native cursor/window pagination budget exhausted; completeness unknown')
-            const oldest = messages[0]
-            const before = oldest ? getMessageId(oldest) : null
-            if (!before) throw new Error('Missing native cursor pagination boundary')
-            const older = await client.getSessionMessages(targetSessionId, limit, before)
-            assertCallerActive()
-            if (older.some(message => !getMessageId(message) || seen.has(getMessageId(message)))) throw new Error('Conflicting native cursor pagination boundary')
-            for (const message of older) seen.add(getMessageId(message))
-            messages = [...older, ...messages]
-            if (older.length < limit && !seen.has(activeRecord.lastCanonicalCursor)) throw new Error('Native cursor missing from bounded history; completeness unknown')
+          while (!hasMessage(activeRecord.lastCanonicalCursor)) {
+            if (reachedSessionStart) throw new Error('Native cursor missing from bounded history; completeness unknown')
+            if (pages >= OPENCODE_BOUNDED_HISTORY_MAX_PAGES) throw new Error('Native cursor/window pagination budget exhausted; completeness unknown')
+            await loadOlderPage()
           }
         } else messages = await client.getSessionMessages(targetSessionId)
+      }
+      // One turn can add more messages than a page holds. Without its prompt the
+      // turn cannot be attributed, so page back to it. A miss is not an error:
+      // the prompt may not be indexed yet and the observer reports that.
+      if (boundedReconciliation && options.runtimePromptMessageId) {
+        while (
+          !hasMessage(options.runtimePromptMessageId)
+          && !reachedSessionStart
+          && pages < OPENCODE_BOUNDED_HISTORY_MAX_PAGES
+        ) await loadOlderPage()
       }
       assertCallerActive()
       const rawStatus = statusMap[targetSessionId] ?? null
