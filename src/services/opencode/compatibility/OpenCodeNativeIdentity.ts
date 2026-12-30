@@ -153,6 +153,14 @@ export async function inspectOpenCodeReadSelection(signal?: AbortSignal, onAcqui
       !['cffaedfe', 'cefaedfe', 'feedfacf', 'feedface', 'cafebabe', 'bebafeca'].includes(magic)) throw new Error('identity_mismatch')
   } finally { await binary.close() }
   signal?.throwIfAborted()
+  try {
+    if (await filesystem.realpath(selected) !== originalPath ||
+        await resolveOpenCodeLinuxWrapper(originalPath) !== executablePath) throw new Error('identity_mismatch')
+  } catch (cause) {
+    if (cause instanceof Error && cause.message === 'identity_mismatch') throw cause
+    throw new Error('identity_mismatch', { cause })
+  }
+  signal?.throwIfAborted()
   const engineVersion = resolveOpenCodeV2EngineVersion(policy.version) ?? policy.version
   return { path: executablePath, policy, fingerprint: executableSha256,
     native: { ...policy, engineVersion, dialect: openCodeV2Dialect(engineVersion), executablePath, executableSha256,
