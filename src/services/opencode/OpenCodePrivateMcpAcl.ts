@@ -145,8 +145,15 @@ export const runWindowsMcpAclScript: WindowsAclRunner = (script) => {
 
 export async function runWindowsMcpAclScriptAsync(script: string): Promise<string> {
   const { executable, args, options } = windowsMcpAclCommand(script);
-  const { stdout } = await execFileAsync(executable, args, options);
-  return stdout;
+  try {
+    const { stdout } = await execFileAsync(executable, args, options);
+    return stdout;
+  } catch (error) {
+    const value = error as { code?: unknown; killed?: unknown; signal?: unknown };
+    console.error('TEST-WINDOWS-ACL-FAILURE', JSON.stringify({ code: typeof value.code === 'number' ? value.code : null,
+      killed: value.killed === true, signal: value.signal === 'SIGTERM' ? 'SIGTERM' : null }));
+    throw error;
+  }
 }
 
 /** Read effective filesystem ACLs; failure/malformed output fails closed. No credential is passed to a process. */

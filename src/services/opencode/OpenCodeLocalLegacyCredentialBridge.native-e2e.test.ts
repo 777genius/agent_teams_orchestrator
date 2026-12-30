@@ -82,7 +82,17 @@ test.skipIf(!process.env.ISSUE1316_NATIVE_V1)('native V1 reads the selected lega
     // catalog. A real runner has completed this in just over 60 seconds.
     const catalogTimer = setTimeout(() => catalog.kill(), 180000)
     try {
-      const [code, output] = await Promise.all([catalog.exited, new Response(catalog.stdout).text(), new Response(catalog.stderr).text()])
+      const [code, output, errors] = await Promise.all([catalog.exited, new Response(catalog.stdout).text(), new Response(catalog.stderr).text()])
+      if (code !== 0) {
+        let errorCode = 'non-json'
+        try {
+          const value = JSON.parse(output) as { error?: { code?: unknown } }
+          const known = ['unsupported-runtime', 'unsupported-action', 'runtime-missing', 'runtime-unhealthy', 'provider-missing',
+            'auth-required', 'auth-failed', 'model-missing', 'model-test-failed', 'unsupported-auth-method']
+          errorCode = typeof value.error?.code === 'string' && known.includes(value.error.code) ? value.error.code : 'other'
+        } catch { /* Do not print unstructured process output or credentials. */ }
+        console.error('TEST-CATALOG-FAILURE', JSON.stringify({ code, errorCode, stdoutBytes: output.length, stderrBytes: errors.length, authorized, rejected }))
+      }
       expect(code).toBe(0)
       const result = JSON.parse(output) as { models: { providerId: string; catalogState: string; models: { modelId: string }[] } }
       expect(result.models).toMatchObject({ providerId: 'local-lab', catalogState: 'fresh' })
