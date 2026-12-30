@@ -831,6 +831,7 @@ jobs:
       # Keep each suite isolated so synthetic wire mocks cannot contaminate the next suite.
       - name: Test qualified V2 transport, catalog and admission contracts
         run: |
+          bun test src/services/opencode/compatibility/OpenCodeLinuxWrapper.test.ts --timeout 30000
           TEST_OPENCODE_NODE_BINARY="$(command -v node)" bun test src/services/opencode/transport/OpenCodeV2ExecutionFetch.test.ts --timeout 30000
           bun test src/services/opencode/transport/OpenCodeV2CatalogDiagnostics.test.ts --timeout 30000
           bun test src/services/opencode/execution/OpenCodeV2AdmissionService.test.ts --timeout 30000
