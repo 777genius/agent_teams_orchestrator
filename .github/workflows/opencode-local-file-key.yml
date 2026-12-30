@@ -6,6 +6,7 @@ on:
       - 'src/services/opencode/OpenCodeLocal*'
       - 'src/services/opencode/OpenCodeProfile*'
       - 'src/services/opencode/host/OpenCodeV2Private*'
+      - 'scripts/opencode-v2-team-native-e2e.ts'
       - '.github/workflows/opencode-local-file-key.yml'
   workflow_dispatch:
 

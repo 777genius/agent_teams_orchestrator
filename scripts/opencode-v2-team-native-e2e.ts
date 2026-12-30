@@ -31,24 +31,17 @@ const read = (file: string) => readFile(file, 'utf8').then(JSON.parse)
 async function readKernelProcess(pid: number) {
   assert(Number.isSafeInteger(pid) && pid > 0)
   if (process.platform === 'win32') {
-    // The independently queried creation time distinguishes a retired process
-    // from a new process that happens to reuse its PID. This test keeps its
-    // bounded Bun child because the pinned Bun 1.4.2 is below node-or-bun's
-    // currently supported minimum; it does not own runtime process custody.
-    const powershell = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32',
-      'WindowsPowerShell', 'v1.0', 'powershell.exe')
-    const script = `$p=Get-Process -Id ${pid} -ErrorAction SilentlyContinue; if ($p) { [Console]::Write($p.StartTime.ToUniversalTime().Ticks) }`
-    const child = Bun.spawn([powershell, '-NoProfile', '-NonInteractive', '-Command', script], { stdout: 'pipe', stderr: 'pipe' })
-    const timer = setTimeout(() => child.kill(), 10000)
-    try {
-      const [code, output] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()])
-      assert.equal(code, 0, 'Windows process identity observation must complete')
-      const ticks = output.trim()
-      if (!ticks) return null
-      assert.match(ticks, /^\d+$/)
-      return { pid, startTicks: ticks, bootId: 'windows-process-creation', state: 'R' }
-    } finally { clearTimeout(timer) }
+    // The independent Windows oracle accepts only an absent PID. A reused PID
+    // is conservatively treated as still live, never as proof of retirement.
+    // This avoids launching a slow PowerShell subprocess for each observation.
+    try { process.kill(pid, 0) }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ESRCH') return null
+      throw error
+    }
+    return { pid, startTicks: '0', bootId: 'windows-pid-absence', state: 'R' }
   }
+
   let stat: string
   try { stat = await readFile(`/proc/${pid}/stat`, 'utf8') }
   catch (error) {
