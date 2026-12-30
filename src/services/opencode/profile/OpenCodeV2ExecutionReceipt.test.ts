@@ -2,7 +2,8 @@ import { openCodeBunVersion } from '../../../constants/openCodeBunVersion.js'
 import { test, expect, mock } from 'bun:test'
 import path from 'node:path'
 import { tmpdir } from 'node:os'
-import { mkdir, mkdtemp, readFile, realpath, writeFile, rm, symlink } from 'node:fs/promises'
+import { mkdir, mkdtemp, open, readFile, realpath, writeFile, rm, symlink } from 'node:fs/promises'
+import { createReadStream } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { createHash } from 'node:crypto'
 import { createOpenCodeV2ExecutionReceipt, resolveOpenCodeV2ReceiptPackageRoot, resolveOpenCodeV2DarwinControllerRuntimeClosure } from './OpenCodeV2ExecutionReceipt.js'
@@ -373,6 +374,37 @@ test.each([['x64', 0x8664], ['arm64', 0xaa64]] as const)('Windows %s receipt adm
     })
   } finally { await rm(f.root, { recursive: true, force: true }) }
 })
+
+test('Windows native receipt accepts the installer-sized CLI while retaining bounded native and controller images', async () => {
+  const f = await receiptFixture('win32', 'x64')
+  const executable = f.identity.executablePath, controller = path.join(f.root, 'node.exe')
+  try {
+    // Exact size of the official @opencode/cli-windows-x64 2.6.7 image.
+    const native = await open(executable, 'r+')
+    try { await native.truncate(273_401_224) } finally { await native.close() }
+    const hash = createHash('sha256')
+    for await (const bytes of createReadStream(executable, { highWaterMark: 1024 * 1024 })) hash.update(bytes)
+    const identity = { ...f.identity, executableSha256: hash.digest('hex') }
+    const receipt = await callReceipt(f, () => null,
+      module => module.createOpenCodeV2ExecutionReceipt('/TEST-unused', identity), undefined, 'win32', 'x64')
+    expect(receipt.executableSha256).toBe(identity.executableSha256)
+
+    const oversize = await open(executable, 'r+')
+    try { await oversize.truncate(350 * 1024 * 1024 + 1) } finally { await oversize.close() }
+    await expect(callReceipt(f, () => null,
+      module => module.createOpenCodeV2ExecutionReceipt('/TEST-unused', identity), undefined, 'win32', 'x64'))
+      .rejects.toThrow('native_selection_changed')
+
+    await writeFile(controller, peExecutable())
+    const controllerFile = await open(controller, 'r+')
+    try { await controllerFile.truncate(256 * 1024 * 1024 + 1) } finally { await controllerFile.close() }
+    await writeFile(executable, peExecutable())
+    const smallIdentity = { ...identity, executableSha256: createHash('sha256').update(await readFile(executable)).digest('hex') }
+    await expect(callReceipt(f, () => null, module => module.createOpenCodeV2ExecutionReceipt('/TEST-unused', smallIdentity, {
+      type: 'local', command: [controller, f.controllerEntry],
+    }), undefined, 'win32', 'x64')).rejects.toThrow('controller_runtime_pe_invalid')
+  } finally { await rm(f.root, { recursive: true, force: true }) }
+}, 120_000)
 
 test.each([['x64', 0x8664], ['arm64', 0xaa64]] as const)('Windows %s receipt rejects malformed, truncated, foreign-architecture and DLL PE sources', async (arch, machine) => {
   const malformed = peExecutable(undefined, machine), truncated = peExecutable(undefined, machine).subarray(0, 0x50)
