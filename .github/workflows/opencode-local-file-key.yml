@@ -67,8 +67,10 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'Failed to prepare TEST user directory ACL' }
             Set-ItemProperty $key -Name AllowDevelopmentWithoutDevLicense -Value 0
             $quote = { param($value) "'" + $value.Replace("'", "''") + "'" }
-            $bun = (Get-Command bun).Source
-            $native = "$env:RUNNER_TEMP/TEST-opencode-v1/node_modules/opencode-windows-x64/bin/opencode.exe"
+            $bun = "$root/bun.exe"
+            $native = "$root/opencode.exe"
+            Copy-Item (Get-Command bun).Source $bun
+            Copy-Item "$env:RUNNER_TEMP/TEST-opencode-v1/node_modules/opencode-windows-x64/bin/opencode.exe" $native
             $script = @(
               '$ErrorActionPreference = ''Stop'''
               '$env:TMP = ' + (& $quote "$root/tmp")
@@ -77,6 +79,7 @@ jobs:
               '$principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())'
               'if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw ''TEST process is elevated'' }'
               "if ((Get-ItemProperty '$key' -Name AllowDevelopmentWithoutDevLicense).AllowDevelopmentWithoutDevLicense -ne 0) { throw 'Developer Mode is enabled' }"
+              'Write-Host ''Native V1 fixture: elevated=False developerMode=0'''
               'Set-Location ' + (& $quote $env:GITHUB_WORKSPACE)
               '& ' + (& $quote $bun) + ' test --timeout 90000 src/services/opencode/OpenCodeLocalLegacyCredentialBridge.native-e2e.test.ts'
               'exit $LASTEXITCODE'
