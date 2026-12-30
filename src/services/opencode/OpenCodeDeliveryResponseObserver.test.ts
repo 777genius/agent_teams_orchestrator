@@ -1345,3 +1345,59 @@ test('completed no-response allows only a successful read-only catalog, not fail
     { toolName: 'read' }, { status: 'errored' }, { output: null }])
     expect(observe(changes).reason).not.toBe('assistant_child_completed_with_non_response_text')
 })
+
+describe('turn interrupted after a useful tool call', () => {
+  const user = message({ id: 'prompt', role: 'user' })
+  const worked = (toolName = 'agent-teams_task_start', output: unknown = {}) => message({
+    id: 'worked', role: 'assistant', parentId: user.id, completedAt: 2, finishReason: 'tool-calls',
+    toolCalls: [{
+      callId: 'call', toolName, input: {}, output, outputText: null, status: 'completed',
+      title: null, isError: false, outputPreview: null, startedAt: 1, completedAt: 2,
+    }],
+  })
+  const truncated = { reasoningText: 'I was about to', completedAt: 3, finishReason: 'length' }
+  const observe = (
+    last: Partial<OpenCodeCanonicalMessage>,
+    options: { first?: OpenCodeCanonicalMessage; status?: 'idle' | 'busy' | null; groupChatId?: string } = {},
+  ) => observeOpenCodeDeliveryResponse({
+    runtimePromptMessageId: user.id,
+    groupChatId: options.groupChatId,
+    summary: summary([
+      user,
+      options.first ?? worked(),
+      message({ id: 'last', role: 'assistant', parentId: user.id, ...last }),
+    ], options.status === undefined ? 'idle' : options.status),
+  })
+
+  test.each(['idle', null] as const)('reports the output limit and keeps the tool state (status %s)', status => {
+    const observed = observe(truncated, { status })
+    expect(observed.state).toBe('responded_non_visible_tool')
+    expect(observed.turnInterruption).toEqual({
+      kind: 'output_limit',
+      assistantMessageId: 'last',
+      reason: 'OpenCode stopped the turn because the model reached its output limit.',
+    })
+  })
+
+  test('reports an error that ended the turn', () => {
+    expect(observe({ hasError: true, errorName: 'APIError', errorMessage: 'Unable to connect.' }).turnInterruption).toEqual({
+      kind: 'error', assistantMessageId: 'last', reason: 'Unable to connect.',
+    })
+  })
+
+  test('stays silent when the turn finished, still runs, was aborted or already answered', () => {
+    const accepted = worked('agent-teams_member_work_sync_report', { accepted: true })
+    const replied = worked('agent-teams_message_send')
+    for (const observed of [
+      observe({ text: 'Done.', completedAt: 3, finishReason: 'stop' }),
+      observe(truncated, { status: 'busy' }),
+      observe({ ...truncated, completedAt: null }),
+      // OpenCode continues by itself after a truncated message that holds a tool call.
+      observe({ ...truncated, toolCalls: worked().toolCalls }),
+      observe({ hasError: true, errorName: 'MessageAbortedError' }),
+      observe(truncated, { first: accepted }),
+      observe(truncated, { first: replied }),
+      observe(truncated, { groupChatId: 'group-1' }),
+    ]) expect(observed.turnInterruption).toBeUndefined()
+  })
+})
