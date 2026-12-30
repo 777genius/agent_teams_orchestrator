@@ -308,7 +308,8 @@ async function operations(authority: ExecutionAuthority, context: ExecutionConte
     executionAssert(dependencyProof && await hashOpenCodeFile(resolved) === dependencyProof.sha256, 'graph_mismatch')
   }
   const wire = new OpenCodeV2ExecutionFetch(endpoint.baseUrl, authority.pin, authority.directory, endpoint.password,
-    { deadline: context.deadline, signal: AbortSignal.any([endpoint.signal, ...(context.signal ? [context.signal] : [])]) }, endpoint.fetch)
+    { deadline: context.deadline, signal: AbortSignal.any([endpoint.signal, ...(context.signal ? [context.signal] : [])]),
+      ...(context.beforePromptSubmission ? { beforePromptSubmission: context.beforePromptSubmission } : {}) }, endpoint.fetch)
   const bridgeWire = new OpenCodeV2BridgeFetch(authority, context, endpoint)
   try {
     wire.check()

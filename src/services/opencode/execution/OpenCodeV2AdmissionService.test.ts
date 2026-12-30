@@ -57,7 +57,7 @@ async function nativeSessionMissing(a = authority): Promise<never> {
   } finally { await wire.dispose() }
 }
 async function setup(selectedAuthority = authority) {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'TEST-r207-store-'))
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'TEST-r207-store-')))
   const store = await OpenCodeV2AdmissionStore.open(root, selectedAuthority)
   const reservation = await store.reserveSession()
   await store.markCreation(reservation.revision, 'accepted')
@@ -78,7 +78,7 @@ describe('durable V2 admission ownership', () => {
     } finally { await rm(root, { recursive: true, force: true }) }
   })
   test('opening a store retains original authority despite caller mutation during filesystem work', async () => {
-    const root = await mkdtemp(path.join(os.tmpdir(), 'TEST-r237-store-authority-'))
+    const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'TEST-r237-store-authority-')))
     const selected = structuredClone({ ...authority, host: { ...authority.host }, model: { ...authority.model, variant: 'high' } })
     const original = structuredClone(selected)
     try {
@@ -189,7 +189,7 @@ describe('durable V2 admission ownership', () => {
       const selected: SessionAuthority = { ...authority,
         host: { ...authority.host, pin, dialect: `v2-${pin}`, selectedCli: { ...authority.host.selectedCli, version: pin } },
         model: { providerID: 'TEST-provider', id: 'catalog-model', variant: 'high' } }
-      const root = await mkdtemp(path.join(os.tmpdir(), 'TEST-r237-variant-'))
+      const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'TEST-r237-variant-')))
       const store = await OpenCodeV2AdmissionStore.open(root, selected)
       const creations: Parameters<ExecutionClient['createSession']>[0][] = []
       let prompts = 0, drift = false
@@ -229,7 +229,7 @@ describe('durable V2 admission ownership', () => {
   // Red if matching foreign native selection alone promotes RESERVED creation
   // into admission authority. The diagnostic read must preserve exact bytes.
   test('merely reserved creation cannot adopt a foreign pre-existing native session', async () => {
-    const root = await mkdtemp(path.join(os.tmpdir(), 'TEST-r237-foreign-session-'))
+    const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'TEST-r237-foreign-session-')))
     const store = await OpenCodeV2AdmissionStore.open(root, authority)
     let creates = 0, prompts = 0, readID = ''
     const consumer = client({ createSession: async () => { creates++; return session() },
@@ -249,7 +249,7 @@ describe('durable V2 admission ownership', () => {
   })
   // Red if a proved-unsubmitted creation can subsequently adopt foreign state.
   test('unsubmitted creation remains fenced after original-ID readback', async () => {
-    const root = await mkdtemp(path.join(os.tmpdir(), 'TEST-r237-unsubmitted-session-'))
+    const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'TEST-r237-unsubmitted-session-')))
     const store = await OpenCodeV2AdmissionStore.open(root, authority)
     let calls = 0
     const sessions = new OpenCodeV2SessionService(client({ createSession: async () => {
@@ -270,7 +270,7 @@ describe('durable V2 admission ownership', () => {
   test('uncertain or unqualified missing-session reads authorize zero creation', async () => {
     for (const failure of [new Error('TEST-read-loss'),
       { _tag: 'SessionNotFoundError', sessionID: authority.sessionID, message: 'TEST-forged' }]) {
-      const root = await mkdtemp(path.join(os.tmpdir(), 'TEST-r237-preflight-'))
+      const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'TEST-r237-preflight-')))
       const store = await OpenCodeV2AdmissionStore.open(root, authority)
       let creates = 0
       const sessions = new OpenCodeV2SessionService(client({ getSession: async () => { throw failure },
@@ -317,6 +317,51 @@ describe('durable V2 admission ownership', () => {
     }
   })
   // Red if fetch precedes submitting persistence or recovery replays an ID.
+  test('a final local authority refusal proves no native input was submitted', async () => {
+    const fixture = await setup(), input = intent(1)
+    let requests = 0
+    const consumer = client({ promptQueue: async () => { requests++; throw new Error('unexpected native request') } })
+    try {
+      const service = new OpenCodeV2AdmissionService(consumer, fixture.store, authority)
+      const result = await service.admitQueue(input, true, undefined, async () => {
+        expect((await fixture.store.snapshot()).admissions[0]?.state).toBe('submitting')
+        throw new Error('TEST-sensitive details')
+      })
+      expect(result.state).toBe('not_submitted')
+      expect(result.disposition).toBe('rejected')
+      expect(JSON.stringify(result)).not.toContain('TEST-sensitive details')
+      expect(requests).toBe(0)
+      expect((await service.admitQueue(input, true)).state).toBe('not_submitted')
+      expect(requests).toBe(0)
+    } finally { await fixture.close() }
+  })
+
+  test('rotation during transport body validation stays not submitted and cannot replay', async () => {
+    const fixture = await setup(), input = intent(1), endpoint = 'http://127.0.0.1:1'
+    let current = true, nativeCalls = 0, guards = 0
+    const wire = new OpenCodeV2ExecutionFetch(endpoint, '2.1.4', '/TEST-project', 'TEST-password', {
+      deadline: Date.now() + 5000,
+      beforePromptSubmission: async () => { guards++; if (!current) throw new Error('TEST-stale-source') },
+    }, async () => { nativeCalls++; return Response.json({}) })
+    const consumer = client({ promptQueue: async () => {
+      const pending = wire.fetch(`${endpoint}/api/session/ses_original/prompt`, { method: 'POST', body: JSON.stringify({
+        id: input.input.nativeInputID, text: input.input.text, delivery: 'queue', resume: true,
+      }) })
+      current = false // The original admission check passed before the wire read the body.
+      await pending
+      throw new Error('unexpected native response')
+    } })
+    try {
+      const service = new OpenCodeV2AdmissionService(consumer, fixture.store, authority)
+      const result = await service.admitQueue(input, true, undefined, async () => { expect(current).toBe(true) })
+      expect(result).toMatchObject({ state: 'not_submitted', disposition: 'rejected' })
+      expect({ nativeCalls, guards }).toEqual({ nativeCalls: 0, guards: 1 })
+      expect(JSON.stringify(result)).not.toContain('TEST-stale-source')
+      expect((await service.admitQueue(input, true)).state).toBe('not_submitted')
+      expect({ nativeCalls, guards }).toEqual({ nativeCalls: 0, guards: 1 })
+    } finally { await wire.dispose(); await fixture.close() }
+  })
+
   test('response loss retains one physical original mutation and read-only recovery', async () => {
     const fixture = await setup(), input = intent(1)
     let requests = 0, journalAtBoundary = '', observedID = '', attempted = false
@@ -437,7 +482,7 @@ describe('durable V2 admission ownership', () => {
   })
   // Red if uncertain create is retried with an original or replacement ID.
   test('uncertain session creation reconciles the reserved ID without recreate', async () => {
-    const root = await mkdtemp(path.join(os.tmpdir(), 'TEST-r207-create-'))
+    const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'TEST-r207-create-')))
     const store = await OpenCodeV2AdmissionStore.open(root, authority); let calls = 0, readID = ''
     const service = new OpenCodeV2SessionService(client({ createSession: async () => { calls++; throw new Error('loss') },
       getSession: async id => { readID = id; return calls === 0 ? nativeSessionMissing() : session() } }), store, authority)

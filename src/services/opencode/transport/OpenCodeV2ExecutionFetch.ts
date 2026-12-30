@@ -56,7 +56,7 @@ export function rejectExecutionBeforeInvocation(code: string): never {
 export function executionAssert(value: unknown, code = 'invalid_response'): asserts value {
   if (!value) throw new ExecutionTransportFailure(code, 'not_submitted')
 }
-export type ExecutionWireContext = { signal?: AbortSignal; deadline: number }
+export type ExecutionWireContext = { signal?: AbortSignal; deadline: number; beforePromptSubmission?: (signal: AbortSignal) => Promise<void> }
 
 /** Finite execution operations only. SSE is consumed within the same deadline,
  * then handed to the official decoder. This slice exposes no live subscription. */
@@ -194,6 +194,14 @@ export class OpenCodeV2ExecutionFetch {
       if (activation) executionAssert(!request.body, 'capabilities_pending')
       this.check(); request.signal.throwIfAborted()
       const signal = AbortSignal.any([controller.signal, request.signal, ...(this.context.signal ? [this.context.signal] : [])])
+      // Parsing a streamed body above can yield after admission's source check.
+      // Fence again after parsing and before invoking native transport. The
+      // guard remains process-local and an invoked request is still UNKNOWN.
+      if (prompt && this.context.beforePromptSubmission) {
+        await this.bound(this.track(Promise.resolve().then(() => this.context.beforePromptSubmission!(signal))),
+          signal, this.context.deadline - Date.now())
+        this.check(); signal.throwIfAborted()
+      }
       // Location initializes the native project scope during startup. This
       // idempotent read shares the finite owner budget, not a second 30s ceiling.
       const remaining = this.context.deadline - Date.now()

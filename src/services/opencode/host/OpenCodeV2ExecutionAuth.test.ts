@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { pathToFileURL } from 'node:url'
 import { Database as SQLite } from 'bun:sqlite'
 import { attachOpenCodeV2SelectedKey, initializeOpenCodeV2ExecutionAuth } from './OpenCodeV2ExecutionAuth.js'
+import { fingerprintOpenCodePrivateAuthFile } from '../OpenCodePrivateAuthFileFingerprint.js'
 import type { ExecutionAuthority, ExecutionContext } from '../execution/OpenCodeV2ExecutionContracts.js'
 import type { SelectedExecutionProfile } from './OpenCodeV2ExecutionBinding.js'
 const digest = (value: string) => createHash('sha256').update(value).digest('hex')
@@ -119,6 +120,41 @@ test('fresh official database skips legacy key import; native key attachment mak
     expect(posts).toBe(1)
   } finally { db?.close(); await f.remove() }
 }, 20_000)
+
+test.each(['2.0.0', '2.1.4'] as const)('private KDF-bound key attaches to a fresh official V2 %s database without a fast auth digest', async version => {
+  const f = await fixture()
+  let db: SQLite | undefined
+  try {
+    const server = Bun.resolveSync(`@opencode/server-v${version}/process`, import.meta.dir)
+    const core = Bun.resolveSync('@opencode/core/database/database', server)
+    const { Database }: typeof import('@opencode/core/database/database') = await import(pathToFileURL(core).href)
+    const { Global }: typeof import('@opencode/util/global') = await import(pathToFileURL(Bun.resolveSync('@opencode/util/global', core)).href)
+    const { Effect }: typeof import('effect') = await import(pathToFileURL(Bun.resolveSync('effect', core)).href)
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () { yield* Database.Service }).pipe(
+      Effect.provide(Database.layer({ path: f.profile.databasePath })),
+      Effect.provide(Global.layerWith({ data: path.dirname(f.auth), cache: f.profile.root, config: f.profile.root,
+        state: f.profile.root, tmp: f.profile.root, bin: f.profile.root, log: f.profile.root, repos: f.profile.root })),
+    )))
+    db = new SQLite(f.profile.databasePath)
+    const kdf = { version: 1, salt: '0123456789abcdeffedcba9876543210' } as const
+    const fingerprint = await fingerprintOpenCodePrivateAuthFile(f.auth, kdf)
+    const profile = { ...f.profile, authSha256: undefined, privateAuth: { kdf, fingerprint, source: {} } } as unknown as SelectedExecutionProfile
+    const location = { directory: profile.directory }
+    const connections = () => (db!.query('select id from credential').all() as { id: string }[]).map(row => ({ type: 'credential', id: row.id }))
+    expect(fingerprint).not.toBe(digest(f.content))
+    await attachOpenCodeV2SelectedKey(profile, {
+      providers: async () => ({ location, data: [{ id: 'groq', integrationID: 'groq' }] }),
+      integration: async id => ({ location, data: { id, methods: [{ type: 'key' }], connections: connections() } }),
+      connect: async (id, key) => {
+        expect(key).toBe('TEST-DUMMY-KEY')
+        db!.query('insert into credential(id,integration_id,label,value,time_created,time_updated) values(?,?,?,?,?,?)')
+          .run('cred_TESTprivate', id, 'API key', JSON.stringify({ type: 'key', key }), 1, 1)
+      },
+    })
+    expect(connections()).toEqual([{ type: 'credential', id: 'cred_TESTprivate' }])
+    expect(JSON.stringify(profile)).not.toContain('TEST-DUMMY-KEY')
+  } finally { db?.close(); await f.remove() }
+}, 20000)
 
 test('changed, absent and unsupported selected auth never reach native mutation', async () => {
   for (const mode of ['changed', 'absent', 'oauth'] as const) {

@@ -1,0 +1,37 @@
+name: OpenCode local file-key compatibility
+
+on:
+  pull_request:
+    paths:
+      - 'src/services/opencode/OpenCodeLocal*'
+      - 'src/services/opencode/OpenCodeProfile*'
+      - 'src/services/opencode/host/OpenCodeV2Private*'
+      - '.github/workflows/opencode-local-file-key.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  local-file-key:
+    name: Local file key (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - name: Test file custody, provider fence and directory migration
+        run: >-
+          bun test --timeout 30000
+          src/services/opencode/OpenCodeLocalCredentialFile.test.ts
+          src/services/opencode/OpenCodeLocalCredentialOrigin.test.ts
+          src/services/opencode/OpenCodeLocalLegacyCredentialBridge.test.ts
+          src/services/opencode/OpenCodeProfileSymlink.test.ts
+          src/services/opencode/host/OpenCodeV2PrivateProviderFetch.test.ts

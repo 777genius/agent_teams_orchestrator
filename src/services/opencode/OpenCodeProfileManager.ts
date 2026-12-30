@@ -1,4 +1,10 @@
 import { snapshotOpenCodeGatewayCredential } from './OpenCodeGatewayCredentialSnapshot.js'
+import { migratedWindowsJunctionTarget, sameWindowsJunctionDestination } from './OpenCodeProfileJunctionTarget.js'
+import { captureOpenCodeLocalCredentialFile } from './OpenCodeLocalCredentialFile.js'
+import { deriveOpenCodePrivateAuthFingerprint } from './OpenCodePrivateAuthFingerprint.js'
+import { captureOpenCodeLocalAuthorityDescriptor } from './OpenCodeLocalAuthorityDescriptor.js'
+import { assertOpenCodeLocalLegacyCredentialBridge, prepareOpenCodeLocalLegacyCredentialBridge } from './OpenCodeLocalLegacyCredentialBridge.js'
+import { selectedLocalCredentialOrigin, type LocalCredentialConfigSource } from './OpenCodeLocalCredentialOrigin.js'
 import { mapLegacyOpenCodeV2Package, mapSelectedOpenCodeV2Model, type ExecutionProviderModels } from './profile/OpenCodeV2ExecutionConfig.js'
 import { readProcessStartTimeMs } from '../../utils/processKill.js'
 import { publishNativeCliFile } from './OpenCodeNativeCliPublication.js'
@@ -489,7 +495,9 @@ async function isDirectorySymlinkTo(linkPath: string, targetPath: string): Promi
 
   try {
     const currentTarget = await readlink(linkPath)
-    return path.resolve(path.dirname(linkPath), currentTarget) === path.resolve(targetPath)
+    return process.platform === 'win32'
+      ? sameWindowsJunctionDestination(linkPath, currentTarget, targetPath)
+      : path.resolve(path.dirname(linkPath), currentTarget) === path.resolve(targetPath)
   } catch (error) {
     if (getErrnoCode(error) === 'EINVAL' || getErrnoCode(error) === 'ENOENT') {
       return false
@@ -572,6 +580,7 @@ async function copyDirectoryContentsPreservingExisting(
   sourcePath: string,
   targetPath: string,
   options: ProfileSymlinkOptions,
+  roots: { source: string; target: string } = { source: sourcePath, target: targetPath },
 ): Promise<void> {
   if (options.abortSignal?.aborted) throwOpenCodeAbortReason(options.abortSignal)
   const entries = await readdir(sourcePath, { withFileTypes: true })
@@ -599,15 +608,36 @@ async function copyDirectoryContentsPreservingExisting(
         throw error
       })
       if (targetStat?.isDirectory() && !targetStat.isSymbolicLink()) {
-        await copyDirectoryContentsPreservingExisting(sourceEntry, targetEntry, options)
+        await copyDirectoryContentsPreservingExisting(sourceEntry, targetEntry, options, roots)
       }
       continue
     }
 
     if (entry.isSymbolicLink()) {
+      const originalLink = process.platform === 'win32' ? await lstat(sourceEntry) : null
       const linkTarget = await readlink(sourceEntry)
       if (options.abortSignal?.aborted) throwOpenCodeAbortReason(options.abortSignal)
-      await symlink(linkTarget, targetEntry).catch(error => {
+      let migratedTarget = linkTarget
+      let linkType: 'junction' | undefined
+      if (process.platform === 'win32') {
+        // Windows junctions need absolute directory targets. Preserve internal
+        // links after the old directory is removed by mapping them into the
+        // migrated tree. File links and unresolved links must fail before that
+        // removal rather than silently losing or following their targets.
+        const targetStat = await stat(sourceEntry)
+        if (!targetStat.isDirectory()) {
+          throw new Error('Cannot migrate a Windows dependency file link without changing its meaning')
+        }
+        const currentLink = await lstat(sourceEntry)
+        if (!originalLink?.isSymbolicLink() || !currentLink.isSymbolicLink()
+          || originalLink.dev !== currentLink.dev || originalLink.ino !== currentLink.ino
+          || originalLink.ctimeMs !== currentLink.ctimeMs || await readlink(sourceEntry) !== linkTarget) {
+          throw new Error('Windows dependency link changed during migration')
+        }
+        migratedTarget = migratedWindowsJunctionTarget(sourceEntry, linkTarget, roots.source, roots.target)
+        linkType = 'junction'
+      }
+      await symlink(migratedTarget, targetEntry, linkType).catch(error => {
         if (getErrnoCode(error) !== 'EEXIST') {
           throw error
         }
@@ -671,7 +701,7 @@ async function ensureDirectorySymlinkUnlocked(
 
     try {
       if (!replacementStarted) finishReplacement()
-      await symlink(targetPath, linkPath, 'dir')
+      await symlink(targetPath, linkPath, process.platform === 'win32' ? 'junction' : 'dir')
       finishReplacement()
       return
     } catch (error) {
@@ -708,7 +738,7 @@ async function ensureDirectorySymlinkUnlocked(
 
   try {
     if (!replacementStarted) finishReplacement()
-    await symlink(targetPath, linkPath, 'dir')
+    await symlink(targetPath, linkPath, process.platform === 'win32' ? 'junction' : 'dir')
     finishReplacement()
     return
   } catch (error) {
@@ -1844,33 +1874,37 @@ async function readSafeOpenCodeRuntimeConfigFile(
 async function readSafeOpenCodeRuntimeConfigImport(
   env: NodeJS.ProcessEnv,
   signal?: AbortSignal,
+  sources?: LocalCredentialConfigSource[],
 ): Promise<Record<string, unknown>> {
   let importedConfig: Record<string, unknown> = {}
+  const paths = getOpenCodeConfigImportPaths(env)
   const importedFiles = await Promise.all(
-    getOpenCodeConfigImportPaths(env).map(filePath => readSafeOpenCodeRuntimeConfigFile(filePath, signal)),
+    paths.map(filePath => readSafeOpenCodeRuntimeConfigFile(filePath, signal)),
   )
-  for (const importedFile of importedFiles) {
+  for (const [index, importedFile] of importedFiles.entries()) {
+    sources?.push({ path: paths[index]!, config: importedFile })
     importedConfig = deepMergeOpenCodeConfig(
       importedConfig,
       importedFile,
     )
   }
 
-  importedConfig = deepMergeOpenCodeConfig(
-    importedConfig,
-    pickSafeOpenCodeRuntimeConfig(safeParseJSONC(env.OPENCODE_CONFIG_CONTENT)),
-  )
+  const inline = pickSafeOpenCodeRuntimeConfig(safeParseJSONC(env.OPENCODE_CONFIG_CONTENT))
+  sources?.push({ path: null, config: inline })
+  importedConfig = deepMergeOpenCodeConfig(importedConfig, inline)
 
   return importedConfig
 }
 
-async function readProjectOpenCodeRuntimeConfig(projectPath: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+async function readProjectOpenCodeRuntimeConfig(projectPath: string, signal?: AbortSignal,
+  sources?: LocalCredentialConfigSource[]): Promise<Record<string, unknown>> {
   let config: Record<string, unknown> = {}
+  const paths = ['opencode.json', 'opencode.jsonc'].map(name => path.join(projectPath, name))
   const configs = await Promise.all(
-    ['opencode.json', 'opencode.jsonc'].map(name =>
-      readSafeOpenCodeRuntimeConfigFile(path.join(projectPath, name), signal)),
+    paths.map(filePath => readSafeOpenCodeRuntimeConfigFile(filePath, signal)),
   )
-  for (const projectConfig of configs) {
+  for (const [index, projectConfig] of configs.entries()) {
+    sources?.push({ path: paths[index]!, config: projectConfig })
     config = deepMergeOpenCodeConfig(
       config,
       projectConfig,
@@ -1972,6 +2006,8 @@ type OpenCodeEffectiveConfigSnapshot = Readonly<{
     selectedAuthIdentity: 'absent' | 'error' | `known:${string}`
   }>
   selectedAuthCredential: Awaited<ReturnType<typeof readOpenCodeAuthCredential>>
+  localCredentialFile?: Readonly<{ reference: string; home: string; configPath: string; metadata: string; kdf: { version: 1; salt: string };
+    readKey(): Promise<string>; assertCurrent(): Promise<void> }>
   authoritySourceFingerprint: string
   appMcpLaunchConfig: Readonly<ResolvedAppMcpLaunchConfig> | null
 }>
@@ -2642,10 +2678,12 @@ async function resolveOpenCodeProfileScopeInternal(
       )
     }
   }
-  const imported = env[OPEN_CODE_SCOPE_CONFIG_CONTENT_ENV]
+  const sourceConfigs: LocalCredentialConfigSource[] = []
+  const retainedConfig = Boolean(env[OPEN_CODE_SCOPE_CONFIG_CONTENT_ENV])
+  const imported = retainedConfig
     ? pickSafeOpenCodeRuntimeConfig(safeParseJSONC(env[OPEN_CODE_SCOPE_CONFIG_CONTENT_ENV]))
-    : await readSafeOpenCodeRuntimeConfigImport(env, input.abortSignal)
-  const project = await readProjectOpenCodeRuntimeConfig(projectPath, input.abortSignal)
+    : await readSafeOpenCodeRuntimeConfigImport(env, input.abortSignal, sourceConfigs)
+  const project = await readProjectOpenCodeRuntimeConfig(projectPath, input.abortSignal, sourceConfigs)
   const mergedRuntimeConfig = deepMergeOpenCodeConfig(imported, project)
   await snapshotOpenCodeGatewayCredential(mergedRuntimeConfig, providerId, env)
   const importedRuntimeConfig = input.purpose === 'catalog' || input.purpose === 'launch_runtime'
@@ -2661,6 +2699,45 @@ async function resolveOpenCodeProfileScopeInternal(
     buildManagedConfig(null, { managedProviderId: providerId }),
   )
   const selectedProviderConfig = asRecord(effective.provider)[providerId] ?? null
+  const selectedSource = findCanonicalProviderConfig(asRecord(mergedRuntimeConfig.provider), providerId)
+  const selectedOptions = asRecord(asRecord(selectedProviderConfig).options)
+  const localReference = selectedOptions.apiKey
+  let localCredentialFile: { reference: string; home: string; configPath: string; metadata: string; identity: `known:${string}`; kdf: { version: 1; salt: string };
+    readKey(): Promise<string>; assertCurrent(): Promise<void> } | undefined
+  const referencePath = typeof localReference === 'string' && localReference.startsWith('{file:') && localReference.endsWith('}')
+    ? localReference.slice(6, -1) : ''
+  if (typeof localReference === 'string' && localReference.startsWith('{file:')
+    && localReference.endsWith('}') && asRecord(selectedProviderConfig).npm === '@ai-sdk/openai-compatible'
+    && selectedSource && !/^gateway-[a-z0-9_-]+-[a-f0-9]{12}$/.test(providerId)
+    && (localReference.startsWith('{file:~/.config/opencode/agent-teams-credentials/')
+      || path.isAbsolute(referencePath) && path.basename(path.dirname(referencePath)) === 'agent-teams-credentials')) {
+    const home = process.platform === 'win32'
+      ? env.USERPROFILE?.trim() || env.HOME?.trim() || os.homedir()
+      : snapshotHomePath
+    const realHome = await realpath(home)
+    const localDirectory = path.join(realHome, '.config', 'opencode', 'agent-teams-credentials')
+    const managed = localReference.startsWith('{file:~/.config/opencode/agent-teams-credentials/')
+      || path.isAbsolute(referencePath) && path.dirname(referencePath) === localDirectory
+    if (managed) {
+      if (retainedConfig) {
+        const currentGlobalSources: LocalCredentialConfigSource[] = []
+        await readSafeOpenCodeRuntimeConfigImport({ ...env, OPENCODE_CONFIG_CONTENT: undefined },
+          input.abortSignal, currentGlobalSources)
+        sourceConfigs.unshift(...currentGlobalSources)
+      }
+      const configPath = selectedLocalCredentialOrigin({ sources: sourceConfigs,
+        providerKey: selectedSource.key, reference: localReference })
+      if (!configPath) throw new Error('OpenCode selected local credential source is unavailable')
+      const captured = await captureOpenCodeLocalCredentialFile({ home, configPath, providerId, reference: localReference })
+      const fingerprintInput = Buffer.from(JSON.stringify(['agent-teams.opencode.local-key/v1', providerId, await captured.readKey()]))
+      let identity: `known:${string}`
+      try { identity = `known:${await deriveOpenCodePrivateAuthFingerprint(fingerprintInput, { version: 1, salt: captured.salt })}` }
+      finally { fingerprintInput.fill(0) }
+      await captured.assertCurrent()
+      localCredentialFile = { reference: localReference, home, configPath, metadata: captured.fileMetadataFingerprint,
+        identity, kdf: { version: 1, salt: captured.salt }, readKey: captured.readKey, assertCurrent: captured.assertCurrent }
+    }
+  }
   const authoritySources = await bindSelectedProviderAuthoritySources({
     providerId,
     providerConfig: selectedProviderConfig,
@@ -2717,7 +2794,7 @@ async function resolveOpenCodeProfileScopeInternal(
   if (cursorCandidate && !cursorNativeAuthorized) {
     throw new Error('OpenCode strict Cursor profile requires current native authentication')
   }
-  const selectedAuthIdentity = cursorNative?.identity ?? selectedAuth.identity
+  const selectedAuthIdentity = cursorNative?.identity ?? localCredentialFile?.identity ?? selectedAuth.identity
   if (
     isStrictAuthorityPurpose(input.purpose)
     && !selectedAuthIsCredential
@@ -2744,6 +2821,7 @@ async function resolveOpenCodeProfileScopeInternal(
   const authoritySourceFingerprint = semanticSecretIdentity('selected-provider-authority', {
     sourceFingerprint: authoritySources.fingerprint,
     authlessAuthorityFingerprint,
+    ...(localCredentialFile ? { localCredentialFileMetadata: localCredentialFile.metadata } : {}),
     ...(cursorAssetsIdentity ? { cursorAssetsIdentity } : {}),
   })
   const retainedAppMcpLaunchConfig = safeParseJSONC(
@@ -2829,7 +2907,8 @@ async function resolveOpenCodeProfileScopeInternal(
       cursorAssetsIdentity,
       managedPaths: snapshotManagedPaths,
       scopeIdentity: buildScopeIdentity(scope),
-      selectedAuthCredential: selectedAuth.credential,
+      selectedAuthCredential: localCredentialFile ? null : selectedAuth.credential,
+      ...(localCredentialFile ? { localCredentialFile } : {}),
       authoritySourceFingerprint,
       appMcpLaunchConfig,
     })
@@ -2839,10 +2918,53 @@ async function resolveOpenCodeProfileScopeInternal(
   return scope
 }
 
+/** Resolve only the exact Desktop-owned reference captured for this issued scope.
+ * The returned closure rechecks the original file and must stay process-local. */
+export async function readOpenCodeSelectedLocalCredential(scope: OpenCodeProfileScope,
+  projectPath: string, reference: string): Promise<Readonly<{ key: string; assertCurrent(): Promise<void> }> | null> {
+  const snapshot = openCodeEffectiveConfigSnapshots.get(scope.scopeToken)
+  if (!snapshot || !isDeepStrictEqual(snapshot.scopeIdentity, buildScopeIdentity(planOpenCodeProfilePolicy(scope).scope))
+    || await canonicalizeOpenCodeProjectPath(projectPath) !== snapshot.projectPath) {
+    throw new Error('OpenCode selected local credential scope is unavailable')
+  }
+  const capture = snapshot.localCredentialFile
+  if (!capture || capture.reference !== reference) return null
+  return { key: await capture.readKey(), assertCurrent: capture.assertCurrent }
+}
+
+/** Private IPC descriptor for the exact captured local authority. No source
+ * content or credential value is serialized into the detached run plan. */
+export async function captureOpenCodeSelectedLocalAuthority(scope: OpenCodeProfileScope,
+  projectPath: string, selectedModelID: string, signal?: AbortSignal) {
+  const snapshot = openCodeEffectiveConfigSnapshots.get(scope.scopeToken)
+  if (!snapshot || scope.purpose !== 'launch_runtime' || !scope.selectedAuthIdentity.startsWith('known:')
+    || !isDeepStrictEqual(snapshot.scopeIdentity, buildScopeIdentity(planOpenCodeProfilePolicy(scope).scope))
+    || await canonicalizeOpenCodeProjectPath(projectPath) !== snapshot.projectPath || !snapshot.localCredentialFile) {
+    throw new Error('OpenCode selected local authority scope is unavailable')
+  }
+  const local = snapshot.localCredentialFile
+  const configPaths = Array.from(new Set([...getOpenCodeConfigImportPaths(snapshot.runtimeEnv),
+    path.join(snapshot.projectPath, 'opencode.json'), path.join(snapshot.projectPath, 'opencode.jsonc')]))
+  signal?.throwIfAborted()
+  const descriptor = await captureOpenCodeLocalAuthorityDescriptor({ home: local.home, projectPath: snapshot.projectPath, configPath: local.configPath,
+    providerId: scope.providerId, reference: local.reference, kdf: local.kdf,
+    selectedAuthIdentity: scope.selectedAuthIdentity as `known:${string}`, keyMetadataFingerprint: local.metadata, configPaths })
+  const current = await resolveOpenCodeProfileScope({ projectPath: snapshot.projectPath,
+    selectedModel: `${scope.providerId}/${selectedModelID}`, purpose: 'launch_runtime', env: snapshot.runtimeEnv,
+    cacheSnapshot: false, abortSignal: signal })
+  if (!isDeepStrictEqual(current, scope)) throw new Error('OpenCode selected local authority scope changed')
+  await local.assertCurrent()
+  signal?.throwIfAborted()
+  return descriptor
+}
+
 /** V2 imports only the selected provider from a process-owned resolution snapshot.
  * The target is a fresh private V2 profile; native legacy migration owns the DB import. */
 export async function materializeOpenCodeSelectedScopeAuth(scope: OpenCodeProfileScope,
-  projectPath: string, targetAuthPath: string, selectedModelID: string | undefined, signal?: AbortSignal, initialPublish?: OpenCodeInitialSelectedAuthPublisher): Promise<Readonly<{ package?: string; baseURL?: string; models?: ExecutionProviderModels }>> {
+  projectPath: string, targetAuthPath: string, selectedModelID: string | undefined, signal?: AbortSignal,
+  initialPublish?: OpenCodeInitialSelectedAuthPublisher, privateLocalAuth = false): Promise<Readonly<{
+    package?: string; baseURL?: string; models?: ExecutionProviderModels; privateAuthKdf?: { version: 1; salt: string }
+  }>> {
   signal?.throwIfAborted()
   const snapshot = openCodeEffectiveConfigSnapshots.get(scope.scopeToken)
   if (!snapshot || !['launch_runtime', 'catalog'].includes(scope.purpose) ||
@@ -2850,7 +2972,24 @@ export async function materializeOpenCodeSelectedScopeAuth(scope: OpenCodeProfil
     await canonicalizeOpenCodeProjectPath(projectPath) !== snapshot.projectPath) {
     throw new Error('OpenCode selected V2 scope is unavailable')
   }
-  const credential = snapshot.selectedAuthCredential
+  const localCredential = snapshot.localCredentialFile
+  const catalogLocal = Boolean(localCredential && scope.purpose === 'catalog' && !privateLocalAuth && !initialPublish)
+  if (localCredential && !catalogLocal && (!privateLocalAuth || initialPublish || scope.purpose !== 'launch_runtime' || !selectedModelID)) {
+    throw new Error('OpenCode private local authentication route is unavailable')
+  }
+  const checkLocalSource = async () => {
+    if (!localCredential) return
+    const current = catalogLocal
+      ? await resolveOpenCodeProfileScopeInternal({ projectPath: snapshot.projectPath, selectedModel: '', purpose: 'catalog',
+          env: snapshot.runtimeEnv, cacheSnapshot: false, abortSignal: signal }, undefined, undefined, undefined, scope.providerId)
+      : await resolveOpenCodeProfileScope({ projectPath: snapshot.projectPath,
+          selectedModel: `${scope.providerId}/${selectedModelID}`, purpose: 'launch_runtime',
+          env: snapshot.runtimeEnv, cacheSnapshot: false, abortSignal: signal })
+    if (!isDeepStrictEqual(current, scope)) throw new Error('OpenCode selected local credential source changed')
+    await localCredential.assertCurrent()
+  }
+  await checkLocalSource()
+  const credential = catalogLocal ? null : localCredential ? { type: 'api', key: await localCredential.readKey() } : snapshot.selectedAuthCredential
   if (credential) {
     const c = credential
     const api = c.type === 'api' && typeof c.key === 'string' && c.key.length > 0 &&
@@ -2866,12 +3005,14 @@ export async function materializeOpenCodeSelectedScopeAuth(scope: OpenCodeProfil
   const models = selectedModelID === undefined || selectedModel === undefined ? undefined : mapSelectedOpenCodeV2Model(selectedModelID, selectedModel)
   // V1-only plugin/provider options cannot silently alter the selected V2 request.
   if (Object.keys(options).some(key => !['baseURL', 'apiKey'].includes(key))) throw new Error('OpenCode selected provider V2 options are unsupported')
-  if (options.apiKey !== undefined && !credential) throw new Error('OpenCode selected provider key is not resolved')
+  if (options.apiKey !== undefined && !credential && !catalogLocal) throw new Error('OpenCode selected provider key is not resolved')
   signal?.throwIfAborted()
   await materializeOpenCodeSelectedAuthCredential({ authPath: targetAuthPath, providerId: scope.providerId, credential, abortSignal: signal, initialPublish })
+  await checkLocalSource()
   signal?.throwIfAborted()
   return { ...(typeof provider.npm === 'string' ? { package: mapLegacyOpenCodeV2Package(provider.npm) } : {}),
-    ...(typeof options.baseURL === 'string' ? { baseURL: options.baseURL } : {}), ...(models ? { models } : {}) }
+    ...(typeof options.baseURL === 'string' ? { baseURL: options.baseURL } : {}), ...(models ? { models } : {}),
+    ...(localCredential && !catalogLocal ? { privateAuthKdf: localCredential.kdf } : {}) }
 }
 
 export async function assertOpenCodePreparedProfileScope(
@@ -2892,6 +3033,12 @@ export async function assertOpenCodePreparedProfileScope(
   const currentCanonicalPath = await canonicalizeOpenCodeProjectPath(projectPath ?? profile.projectPath)
   if (currentCanonicalPath !== snapshot.projectPath) {
     throw new Error('OpenCode prepared profile canonical project path changed')
+  }
+  if (snapshot.localCredentialFile) {
+    if (profile.homePath !== path.join(profile.profileRootPath, 'home') || profile.env.HOME !== profile.homePath
+      || profile.env.USERPROFILE !== profile.homePath) throw new Error('OpenCode prepared local profile home changed')
+    await snapshot.localCredentialFile.assertCurrent()
+    await assertOpenCodeLocalLegacyCredentialBridge(profile.homePath, profile.profileScope.providerId, snapshot.localCredentialFile)
   }
 }
 
@@ -3755,6 +3902,10 @@ export class OpenCodeProfileManager {
       ensureOpenCodeDirectory(sharedToolCachePath),
       ensureOpenCodeDirectory(workingDirectoryPath),
     ])
+    if (policy && configSnapshot?.localCredentialFile) {
+      await prepareOpenCodeLocalLegacyCredentialBridge(homePath, policy.scope.providerId,
+        configSnapshot.localCredentialFile, options.abortSignal)
+    }
     let nativeCliCredentialBridge: OpenCodeNativeCliCredentialBridge | null = null
     let cursorMcpConfigPath: string | null = null
     if (managedSubscriptionPlugins.length > 0 && policy?.reconcileAuth !== false) {
@@ -3888,9 +4039,11 @@ export class OpenCodeProfileManager {
     if (strictCursor && (!finalCursorNative || finalCursorNative.identity !== selectedSourceAuthIdentity)) {
       throw new Error('OpenCode strict Cursor native authority changed at finalization')
     }
+    if (configSnapshot?.localCredentialFile) await configSnapshot.localCredentialFile.assertCurrent()
     const selectedManagedAuthIdentity = policy
       ? strictCursor ? finalCursorNative!.identity
-        : await readSelectedManagedAuthIdentity(managedAuthPath, policy.scope.providerId)
+        : configSnapshot?.localCredentialFile ? policy.scope.selectedAuthIdentity
+          : await readSelectedManagedAuthIdentity(managedAuthPath, policy.scope.providerId)
       : undefined
     const authState = await (async () => {
       if (policy) {
@@ -4022,6 +4175,7 @@ export async function readOpenCodeSelectedScopeMetadata(scope: OpenCodeProfileSc
     !isDeepStrictEqual(snapshot.scopeIdentity, buildScopeIdentity(planOpenCodeProfilePolicy(scope).scope)) ||
     await canonicalizeOpenCodeProjectPath(projectPath) !== snapshot.projectPath)
     throw new Error('OpenCode selected scope metadata is unavailable')
+  if (snapshot.localCredentialFile) await snapshot.localCredentialFile.assertCurrent()
   return { ...await collectProjectBehaviorMetadata(snapshot.projectPath, snapshot.runtimeEnv),
     authoritySourceFingerprint: snapshot.authoritySourceFingerprint, selectedAuthIdentity: snapshot.scopeIdentity.selectedAuthIdentity }
 }
@@ -4053,7 +4207,8 @@ export async function materializeOpenCodeV2CatalogScope(scope: OpenCodeProfileSc
     authPath: path.join(snapshot.managedPaths.data, 'opencode', 'auth.json') }
 }
 
-export async function resolveOpenCodeV2CatalogProfileScope(input: { projectPath?: string | null; providerId: string; abortSignal?: AbortSignal }) {
+export async function resolveOpenCodeV2CatalogProfileScope(input: { projectPath?: string | null; providerId: string; abortSignal?: AbortSignal; env?: NodeJS.ProcessEnv }) {
   if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,255}$/.test(input.providerId)) throw new Error('OpenCode catalog provider is invalid')
-  return resolveOpenCodeProfileScopeInternal({ projectPath: input.projectPath, purpose: 'catalog', selectedModel: '', abortSignal: input.abortSignal }, undefined, undefined, undefined, input.providerId)
+  return resolveOpenCodeProfileScopeInternal({ projectPath: input.projectPath, purpose: 'catalog', selectedModel: '', abortSignal: input.abortSignal,
+    env: input.env }, undefined, undefined, undefined, input.providerId)
 }

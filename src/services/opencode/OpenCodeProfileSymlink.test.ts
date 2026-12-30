@@ -4,6 +4,7 @@ import path from 'node:path'
 import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
 import * as lockfile from '../../utils/lockfile.js'
 import { ensureDirectorySymlink } from './OpenCodeProfileManager.js'
+import { migratedWindowsJunctionTarget, sameWindowsJunctionDestination } from './OpenCodeProfileJunctionTarget.js'
 
 let root: string
 let source: string
@@ -16,6 +17,45 @@ beforeEach(async () => {
   await fs.mkdir(target)
 })
 afterEach(async () => { await fs.rm(root, { recursive: true, force: true }) })
+
+test('maps Windows junction targets inside a migrated dependency directory only', () => {
+  const sourceRoot = 'C:\\test\\profile\\node_modules'
+  const targetRoot = 'C:\\test\\shared\\node_modules'
+  const link = 'C:\\test\\profile\\node_modules\\scope\\package'
+  expect(migratedWindowsJunctionTarget(link, '..\\nested', sourceRoot, targetRoot))
+    .toBe('C:\\test\\shared\\node_modules\\nested')
+  expect(migratedWindowsJunctionTarget(link, 'C:\\test\\profile\\node_modules\\nested', sourceRoot, targetRoot))
+    .toBe('C:\\test\\shared\\node_modules\\nested')
+  expect(migratedWindowsJunctionTarget(link, '\\\\?\\C:\\test\\profile\\node_modules\\nested', sourceRoot, targetRoot))
+    .toBe('C:\\test\\shared\\node_modules\\nested')
+  expect(migratedWindowsJunctionTarget(link, 'C:\\test\\profile\\node_modules-other\\nested', sourceRoot, targetRoot))
+    .toBe('C:\\test\\profile\\node_modules-other\\nested')
+  expect(migratedWindowsJunctionTarget(link, 'D:\\other\\nested', sourceRoot, targetRoot))
+    .toBe('D:\\other\\nested')
+  expect(migratedWindowsJunctionTarget('\\\\server\\share\\source\\link',
+    '\\\\?\\UNC\\server\\share\\source\\nested', '\\\\server\\share\\source', '\\\\server\\share\\target'))
+    .toBe('\\\\server\\share\\target\\nested')
+})
+
+test('recognizes the same Windows junction target with an extended prefix', () => {
+  const link = 'C:\\test\\profile\\node_modules'
+  const target = 'C:\\test\\shared\\node_modules'
+  expect(sameWindowsJunctionDestination(link, '\\\\?\\C:\\test\\shared\\node_modules', target)).toBe(true)
+  expect(sameWindowsJunctionDestination(link, '\\\\?\\C:\\test\\other\\node_modules', target)).toBe(false)
+  expect(sameWindowsJunctionDestination('\\\\server\\share\\source\\link',
+    '\\\\?\\UNC\\server\\share\\target', '\\\\server\\share\\target')).toBe(true)
+})
+
+test('creates and reuses the shared dependency directory link', async () => {
+  await fs.rmdir(source)
+  await fs.writeFile(path.join(target, 'test-package'), 'available')
+  await ensureDirectorySymlink(source, target)
+  expect((await fs.lstat(source)).isSymbolicLink()).toBe(true)
+  expect(await fs.realpath(source)).toBe(await fs.realpath(target))
+  expect(await fs.readFile(path.join(source, 'test-package'), 'utf8')).toBe('available')
+  await ensureDirectorySymlink(source, target)
+  expect(await fs.realpath(source)).toBe(await fs.realpath(target))
+})
 
 test('3645 existing shared files need no copies; missing nested files are preserved', async () => {
   // Match the observed legacy directory size, without copying real user data.
@@ -31,7 +71,7 @@ test('3645 existing shared files need no copies; missing nested files are preser
     await ensureDirectorySymlink(source, target)
     expect(copy).not.toHaveBeenCalled()
     expect(await fs.readFile(path.join(target, '0.js'), 'utf8')).toBe('shared')
-    expect(await fs.readlink(source)).toBe(target)
+    expect(await fs.realpath(source)).toBe(await fs.realpath(target))
     await ensureDirectorySymlink(source, target)
     expect(copy).not.toHaveBeenCalled()
   } finally { copy.mockRestore() }
@@ -44,22 +84,43 @@ test('merges missing files and preserves file, directory and symlink conflicts',
   await fs.mkdir(path.join(source, 'dir-conflict'))
   await fs.writeFile(path.join(target, 'dir-conflict'), 'shared-file')
   await fs.writeFile(path.join(source, 'link-conflict'), 'profile-file')
-  await fs.symlink('dir-conflict', path.join(target, 'link-conflict'))
-  await fs.symlink('nested', path.join(source, 'new-link'))
+  if (process.platform === 'win32') {
+    await fs.mkdir(path.join(target, 'linked-destination'))
+    await fs.symlink(path.join(target, 'linked-destination'), path.join(target, 'link-conflict'), 'junction')
+    await fs.symlink(path.join(source, 'nested'), path.join(source, 'new-link'), 'junction')
+  } else {
+    await fs.symlink('dir-conflict', path.join(target, 'link-conflict'))
+    await fs.symlink('nested', path.join(source, 'new-link'))
+  }
   await ensureDirectorySymlink(source, target)
   expect(await fs.readFile(path.join(target, 'nested', 'new'), 'utf8')).toBe('new')
   expect(await fs.readFile(path.join(target, 'dir-conflict'), 'utf8')).toBe('shared-file')
-  expect(await fs.readlink(path.join(target, 'link-conflict'))).toBe('dir-conflict')
-  expect(await fs.readlink(path.join(target, 'new-link'))).toBe('nested')
+  if (process.platform === 'win32') {
+    expect(await fs.realpath(path.join(target, 'link-conflict'))).toBe(await fs.realpath(path.join(target, 'linked-destination')))
+    expect(await fs.realpath(path.join(target, 'new-link'))).toBe(await fs.realpath(path.join(target, 'nested')))
+  } else {
+    expect(await fs.readlink(path.join(target, 'link-conflict'))).toBe('dir-conflict')
+    expect(await fs.readlink(path.join(target, 'new-link'))).toBe('nested')
+  }
+})
+
+test.skipIf(process.platform !== 'win32')('migrates an internal Windows junction without retaining the removed source path', async () => {
+  const nested = path.join(source, 'nested')
+  await fs.mkdir(nested)
+  await fs.writeFile(path.join(nested, 'package.json'), 'TEST-package')
+  await fs.symlink(nested, path.join(source, 'package-link'), 'junction')
+  await ensureDirectorySymlink(source, target)
+  expect(await fs.realpath(path.join(target, 'package-link'))).toBe(await fs.realpath(path.join(target, 'nested')))
+  expect(await fs.readFile(path.join(target, 'package-link', 'package.json'), 'utf8')).toBe('TEST-package')
 })
 
 test('retries transient Windows lock contention without broadening POSIX lock errors', async () => {
   const lockPath = `${source}.prepare-lock`
   const realLock = lockfile.lock
-  let calls = 0
+  const calls: string[] = []
   const lock = spyOn(lockfile, 'lock').mockImplementation(async (...args) => {
-    calls += 1
-    if (calls === 1) {
+    calls.push(String(args[0]))
+    if (calls.length === 1) {
       const error = Object.assign(new Error('transient TEST contention'), {
         code: process.platform === 'win32' ? 'EPERM' : 'ELOCKED',
       })
@@ -69,16 +130,14 @@ test('retries transient Windows lock contention without broadening POSIX lock er
   })
   try {
     await ensureDirectorySymlink(source, target)
-    expect(calls).toBe(2)
-    expect(await fs.readlink(source)).toBe(target)
+    expect(calls).toEqual([lockPath, lockPath, `${target}.migration-lock`])
+    expect(await fs.realpath(source)).toBe(await fs.realpath(target))
   } finally {
     lock.mockRestore()
   }
 })
 
-test('permanent Windows access denial exits after a short bounded retry window', {
-  skip: process.platform !== 'win32',
-}, async () => {
+test.skipIf(process.platform !== 'win32')('permanent Windows access denial exits after a short bounded retry window', async () => {
   const accessDenied = Object.assign(new Error('TEST permanent access denial'), { code: 'EPERM' })
   let attempts = 0
   const lock = spyOn(lockfile, 'lock').mockImplementation(async () => {
@@ -161,7 +220,7 @@ test('abort during removal restores the symlink before reporting cancellation', 
   try {
     await expect(ensureDirectorySymlink(source, target, { abortSignal: controller.signal }))
       .rejects.toThrow('cancel during removal')
-    expect(await fs.readlink(source)).toBe(target)
+    expect(await fs.realpath(source)).toBe(await fs.realpath(target))
     expect(await fs.readFile(path.join(source, 'new'), 'utf8')).toBe('new')
   } finally { remove.mockRestore() }
 })
@@ -196,7 +255,7 @@ for (const kind of ['file', 'dangling directory link'] as const) {
         expect((await fs.lstat(conflictPath)).isSymbolicLink()).toBe(true)
         await expect(fs.stat(conflictPath)).rejects.toMatchObject({ code: 'ENOENT' })
       }
-      expect(await fs.readlink(source)).toBe(target)
+      expect(await fs.realpath(source)).toBe(await fs.realpath(target))
     } finally {
       create.mockRestore()
     }

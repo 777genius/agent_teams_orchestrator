@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import path from 'node:path'
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { pathToFileURL } from 'node:url'
@@ -6,6 +7,7 @@ import { pathToFileURL } from 'node:url'
 /** Opt-in protocol1 team E2E, using genuine native processes, sessions and proof.
  * TEST_OPENCODE_V2_NATIVE_BINARY=/absolute/path/to/opencode bun scripts/opencode-v2-team-native-e2e.ts
  * Optional: TEST_EVIDENCE_DIR=/absolute/output, TEST_KEEP_NATIVE_PROFILES=1.
+ * TEST_LOCAL_FILE_KEY=1 exercises an app-owned local file key and verifies Bearer.
  * Only the model HTTP and controller MCP peers are fixtures. Public production
  * readiness/launch/send/observe/transcript/stop use their normal implementations.
  * This covers the runtime protocol boundary; it does not drive the desktop UI or
@@ -16,7 +18,8 @@ const binary = process.env.TEST_OPENCODE_V2_NATIVE_BINARY
 assert(binary && path.isAbsolute(binary), 'Set TEST_OPENCODE_V2_NATIVE_BINARY to a genuine supported CLI')
 assert.equal(process.platform, 'linux', 'This opt-in lane verifies Linux process-group retirement')
 const load = (relative: string) => import(pathToFileURL(path.join(repo, relative)).href)
-const modelId = 'opencode/big-pickle', upstreamModel = 'TEST-team-native-upstream'
+const localFileKey = process.env.TEST_LOCAL_FILE_KEY === '1'
+const modelId = localFileKey ? 'local-lab/model' : 'opencode/big-pickle', upstreamModel = 'TEST-team-native-upstream'
 const evidenceDirectory = process.env.TEST_EVIDENCE_DIR
 const save = (file: string, value: unknown) => writeFile(file, JSON.stringify(value, null, 2), { mode: 0o600 })
 const read = (file: string) => readFile(file, 'utf8').then(JSON.parse)
@@ -86,7 +89,7 @@ if (process.argv[2] !== 'child') {
         return Response.json({ jsonrpc: '2.0', id: body.id, result })
       }
       assert.equal(url.pathname, '/v1/chat/completions'); assert.equal(request.method, 'POST')
-      assert.equal(request.headers.get('authorization'), 'Bearer public')
+      assert.equal(request.headers.get('authorization'), localFileKey ? 'Bearer TEST-ONLY-KEY' : 'Bearer public')
       assert.equal(request.headers.get('x-opencode-client'), 'agent-teams-execution')
       const body: any = await request.json(); assert.equal(body.stream, true)
       const messages = JSON.stringify(body.messages), tools: string[] = (body.tools ?? []).map((tool: any) => tool.function?.name).sort()
@@ -136,14 +139,29 @@ if (process.argv[2] !== 'child') {
     } catch (error) { fixtureFailures.push(String(error)); return new Response('TEST fixture mismatch', { status: 400 }) }
   } })
   const url = `http://127.0.0.1:${server.port}`
-  const config = { model: modelId, provider: { opencode: { options: { baseURL: `${url}/v1` }, models: { 'big-pickle': {
-    id: upstreamModel, name: 'TEST native team', cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
-    tool_call: true, modalities: { input: ['text'], output: ['text'] }, limit: { context: 16384, output: 512 },
-  } } } } }
+  const model = { id: upstreamModel, name: 'TEST native team', cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
+    tool_call: true, modalities: { input: ['text'], output: ['text'] }, limit: { context: 16384, output: 512 } }
+  let configContent: string | undefined
+  if (localFileKey) {
+    const configPath = path.join(project, 'opencode.json')
+    const credentialDirectory = path.join(roots.env.HOME!, '.config', 'opencode', 'agent-teams-credentials')
+    await mkdir(credentialDirectory, { recursive: true, mode: 0o700 })
+    const scopeHash = createHash('sha256').update(configPath).digest('hex').slice(0, 16)
+    const credentialPath = path.join(credentialDirectory, `local-lab-${scopeHash}-${crypto.randomUUID()}.key`)
+    await writeFile(credentialPath, 'TEST-ONLY-KEY', { mode: 0o600 })
+    await writeFile(configPath, JSON.stringify({ model: modelId, provider: { 'local-lab': {
+      npm: '@ai-sdk/openai-compatible', options: { baseURL: `${url}/v1`, apiKey: `{file:${credentialPath}}` }, models: { model },
+    } } }), { mode: 0o600 })
+  } else {
+    configContent = JSON.stringify({ model: modelId, provider: { opencode: {
+      options: { baseURL: `${url}/v1` }, models: { 'big-pickle': model },
+    } } })
+  }
   const env = { ...roots.env, NODE_ENV: 'test', TEST_RUNTIME_REPO: repo, TEST_OPENCODE_V2_NATIVE_BINARY: binary,
     CLAUDE_MULTIMODEL_OPENCODE_BIN_PATH: binary, CLAUDE_MULTIMODEL_DATA_HOME: path.join(roots.root, 'data/runtime'),
     CLAUDE_MULTIMODEL_CACHE_HOME: path.join(roots.root, 'cache/runtime'), CLAUDE_MULTIMODEL_AGENT_TEAMS_MCP_URL: `${url}/mcp`,
-    OPENCODE_CONFIG_CONTENT: JSON.stringify(config), OPENCODE_DISABLE_AUTOUPDATE: '1', OPENCODE_DISABLE_MODELS_FETCH: '1' }
+    ...(localFileKey ? { TEST_LOCAL_FILE_KEY: '1' } : { OPENCODE_CONFIG_CONTENT: configContent! }),
+    OPENCODE_DISABLE_AUTOUPDATE: '1', OPENCODE_DISABLE_MODELS_FETCH: '1' }
   const children: any[] = []
   const run = async (stage: string) => {
     const child = Bun.spawn([process.execPath, import.meta.path, 'child', fixtureFile, stage], { cwd: project, env, stdout: 'pipe', stderr: 'pipe' })
@@ -217,7 +235,7 @@ if (process.argv[2] !== 'child') {
     await save(resultFile, { readiness })
     assert.equal(readiness.data.state, 'ready'); assert.equal(readiness.data.launchAllowed, true)
     const proof = readiness.data.executionProof, handshake = readiness.data.launchHandshake
-    assert(proof && handshake); assert.equal(proof.credentialMode, 'none'); assert.equal(proof.reusable, true)
+    assert(proof && handshake); assert.equal(proof.credentialMode, localFileKey ? 'api' : 'none'); assert.equal(proof.reusable, true)
     assert.equal(proof.modelId, modelId); assert.equal(handshake.sourceCapabilities.teamLaunch, true)
     assert.equal(handshake.server.runtime.capabilitySnapshotId, proof.capabilitySnapshotId)
     assert.equal(handshake.expectedBehaviorFingerprint, proof.expectedBehaviorEvidence.expectedBehaviorFingerprint)

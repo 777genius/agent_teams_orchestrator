@@ -15,8 +15,10 @@ import { constants } from 'node:fs'
 import { executionAssert, executionHash, executionRecord } from '../execution/OpenCodeV2ExecutionContracts.js'
 import { OPENCODE_V2_UNSUPPORTED_EXTENSION_PROVIDER_IDS } from '../catalog/OpenCodeV2KeyIntegrations.js'
 import { hashOpenCodeFile, inspectOpenCodeReadSelection } from '../compatibility/OpenCodeNativeIdentity.js'
+import { fingerprintOpenCodePrivateAuthFile } from '../OpenCodePrivateAuthFileFingerprint.js'
+import type { OpenCodePrivateAuthKdf } from '../OpenCodePrivateAuthFingerprint.js'
 import { resolveClaudeMultimodelPaths } from '../OpenCodeManagedPaths.js'
-import { collectProjectBehaviorMetadata, canonicalizeOpenCodeProjectPath, materializeOpenCodeSelectedScopeAuth, resolveOpenCodeProfileScope, readOpenCodeSelectedScopeMetadata } from '../OpenCodeProfileManager.js'
+import { collectProjectBehaviorMetadata, canonicalizeOpenCodeProjectPath, captureOpenCodeSelectedLocalAuthority, materializeOpenCodeSelectedScopeAuth, resolveOpenCodeProfileScope, readOpenCodeSelectedScopeMetadata } from '../OpenCodeProfileManager.js'
 import { normalizeOpenCodeProjectIdentity } from '../OpenCodeProjectIdentity.js'
 import { raceOpenCodeAbortSignal } from '../OpenCodeRuntimeDeadline.js'
 import { resolveOpenCodeAppMcpLaunchConfig } from '../OpenCodeMcpManager.js'
@@ -208,7 +210,14 @@ export async function createOpenCodeV2LaunchPlan(envelope: BridgeEnvelope): Prom
   const plan = await buildOpenCodeV2InternalRunPlanWithNative(selection, body, preconditions.commandLeaseId, native)
   try {
     executionAssert(plan.members.every(member => member.profile.config.sha256 === verified.proof!.managedConfigFingerprint), 'run_launch_config_variant_changed')
-    for (const member of plan.members) executionAssert(await hashOpenCodeFile(path.join(member.profile.root, 'data/opencode/auth.json')) === verified.proof.managedAuthFingerprint, 'run_launch_selected_auth_changed')
+    for (const member of plan.members) {
+      const file = path.join(member.profile.root, 'data/opencode/auth.json')
+      const fingerprint = member.profile.privateAuth
+        ? await fingerprintOpenCodePrivateAuthFile(file, member.profile.privateAuth.kdf)
+        : await hashOpenCodeFile(file)
+      executionAssert(fingerprint === verified.proof.managedAuthFingerprint, 'run_launch_selected_auth_changed')
+    }
+    await readOpenCodeSelectedScopeMetadata(selection.scope, selection.project)
     executionAssert((await collectProjectBehaviorMetadata(selection.project)).projectBehaviorFingerprint === verified.proof.projectBehaviorFingerprint, 'run_launch_project_behavior_or_proof_changed')
     executionAssert(Date.parse(verified.proof.expiresAt) > Date.now(), 'run_launch_execution_proof_expired')
     return { ...plan, qualification: { capabilitySnapshotId: verified.proof.capabilitySnapshotId,
@@ -367,10 +376,22 @@ export async function createOpenCodeV2PreparedMember(selection: Awaited<ReturnTy
     })) }
     let config: ReturnType<typeof createOpenCodeV2ExecutionConfig>
     let managedAuthFingerprint: string
+    let privateAuthKdf: OpenCodePrivateAuthKdf | undefined
+    let privateAuthSource: Awaited<ReturnType<typeof captureOpenCodeSelectedLocalAuthority>> | undefined
     {
-      const provider = await materializeOpenCodeSelectedScopeAuth(selection.scope, selection.project, managedAuthPath,
-        selection.model.id, input.signal, undefined)
-      managedAuthFingerprint = await hashOpenCodeFile(managedAuthPath, input.signal)
+      const materialized = await materializeOpenCodeSelectedScopeAuth(selection.scope, selection.project, managedAuthPath,
+        selection.model.id, input.signal, undefined, true)
+      const { privateAuthKdf: selectedKdf, ...provider } = materialized
+      privateAuthKdf = selectedKdf
+      executionAssert(!privateAuthKdf || !anonymous, 'run_selected_auth_changed')
+      if (privateAuthKdf) {
+        privateAuthSource = await captureOpenCodeSelectedLocalAuthority(selection.scope, selection.project, selection.model.id, input.signal)
+        executionAssert(executionHash(privateAuthSource.kdf) === executionHash(privateAuthKdf)
+          && privateAuthSource.selectedAuthIdentity === selection.scope.selectedAuthIdentity, 'run_selected_auth_changed')
+      }
+      managedAuthFingerprint = privateAuthKdf
+        ? await fingerprintOpenCodePrivateAuthFile(managedAuthPath, privateAuthKdf, input.signal)
+        : await hashOpenCodeFile(managedAuthPath, input.signal)
       // An empty sealed store binds the normal proof without pretending the native
       // public marker is a credential. The host's read-only catalog guard must still
       // qualify this exact free model before admitting any native session.
@@ -387,12 +408,16 @@ export async function createOpenCodeV2PreparedMember(selection: Awaited<ReturnTy
     if (selection.controller.type === 'local' && selection.controller.environment?.AGENT_TEAMS_MCP_CLAUDE_DIR)
       env.AGENT_TEAMS_MCP_CLAUDE_DIR = selection.controller.environment.AGENT_TEAMS_MCP_CLAUDE_DIR
     const profile: SelectedExecutionProfile = { epoch: randomUUID(), root, directory: selection.project,
-      databasePath: path.join(nativeData, 'opencode.db'), ...(anonymous ? {} : { authSha256: managedAuthFingerprint }), env, envSha256: executionHash(env),
+      databasePath: path.join(nativeData, 'opencode.db'), ...(anonymous ? {} : privateAuthKdf
+        ? { privateAuth: { fingerprint: managedAuthFingerprint, kdf: privateAuthKdf, source: privateAuthSource! } }
+        : { authSha256: managedAuthFingerprint }), env, envSha256: executionHash(env),
       config: { directory: configDirectory, content: config.content, sha256: config.sha256 }, selection: selected }
     input.signal?.throwIfAborted()
     const metadata = await readOpenCodeSelectedScopeMetadata(selection.scope, selection.project)
     executionAssert(metadata.selectedAuthIdentity === selection.scope.selectedAuthIdentity &&
-      await hashOpenCodeFile(managedAuthPath, input.signal) === managedAuthFingerprint, 'run_selected_auth_changed')
+      (privateAuthKdf ? await fingerprintOpenCodePrivateAuthFile(managedAuthPath, privateAuthKdf, input.signal)
+        : await hashOpenCodeFile(managedAuthPath, input.signal)) === managedAuthFingerprint, 'run_selected_auth_changed')
+    if (privateAuthKdf) await readOpenCodeSelectedScopeMetadata(selection.scope, selection.project)
     const prepared: OpenCodePreparedProfile = {
       projectPath: selection.project, canonicalProjectPath: selection.project, workingDirectoryPath: selection.project,
       scopeToken: selection.scope.scopeToken, profileRootKey: executionHash({ project: selection.project,
@@ -404,6 +429,7 @@ export async function createOpenCodeV2PreparedMember(selection: Awaited<ReturnTy
       xdgDataHome: env.XDG_DATA_HOME!, xdgCacheHome: env.XDG_CACHE_HOME!,
       managedAuthPath, sourceAuthPath: null, sourceAuthFingerprint: metadata.selectedAuthIdentity.startsWith('known:')
         ? metadata.selectedAuthIdentity.slice(6) : null, managedAuthFingerprint,
+      ...(privateAuthKdf ? { managedAuthKdf: privateAuthKdf } : {}),
       selectedSourceAuthIdentity: metadata.selectedAuthIdentity, selectedManagedAuthIdentity: metadata.selectedAuthIdentity,
       authoritySourceFingerprint: metadata.authoritySourceFingerprint,
       authState: metadata.selectedAuthIdentity === 'absent' ? 'missing' : 'ok', env,

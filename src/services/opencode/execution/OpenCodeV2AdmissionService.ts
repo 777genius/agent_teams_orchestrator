@@ -49,7 +49,8 @@ export class OpenCodeV2AdmissionService {
     this.authority = structuredClone(authority)
     executionAssert(executionHash(client.authority) === executionHash(authority.host), 'authority_conflict')
   }
-  async admitQueue(intent: QueueIntent, resumePolicy: boolean, onReserved?: (record: AdmissionRecord) => Promise<void>): Promise<AdmissionRecord> {
+  async admitQueue(intent: QueueIntent, resumePolicy: boolean, onReserved?: (record: AdmissionRecord) => Promise<void>,
+    beforeNativeSubmission?: () => Promise<void>): Promise<AdmissionRecord> {
     intent = JSON.parse(canonicalExecutionJSON(intent)) as QueueIntent
     const hash = validateIntent(intent, resumePolicy)
     // A fresh read verifies session selection; neither aliases nor recovery can
@@ -76,6 +77,16 @@ export class OpenCodeV2AdmissionService {
     }
     if (reserved.state !== 'prepared') return reserved
     const sent = await this.store.submitting(intent.identity.requestId, reserved.revision)
+    if (beforeNativeSubmission) {
+      try { await beforeNativeSubmission() }
+      catch {
+        // The native call has not been invoked. Record this as a proven refusal,
+        // preserving the original request identity and the no-replay fence.
+        return this.store.update(intent.identity.requestId, sent.revision, {
+          state: 'not_submitted', disposition: 'rejected', complete: false,
+        })
+      }
+    }
     try {
       const receipt = await this.client.promptQueue(this.authority.sessionID, intent.input)
       const nativePayloadHash = verifyReceipt(receipt, intent, this.authority)

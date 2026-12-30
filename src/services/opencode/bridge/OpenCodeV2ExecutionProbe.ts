@@ -23,7 +23,7 @@ import type { QueueIntent } from '../execution/OpenCodeV2AdmissionService.js'
 type Selection = Awaited<ReturnType<typeof inspectOpenCodeV2SourceAvailability>>
 export type OpenCodeV2ProbeIntent = { sourceKey: string; binding: RunBinding; sessionID: string; intentHash: string }
 /** `native_owner_retired`: the original owner is proven gone before any input was submitted. */
-type ProbeFailure = RunProbeFailure | 'native_owner_retired' | 'native_owner_not_started'
+type ProbeFailure = RunProbeFailure | 'native_owner_retired' | 'native_owner_not_started' | 'native_input_not_submitted'
 type ProbeRecord = { sourceKey: string; binding: RunBinding; sessionID: string; intent: QueueIntent;
   submitted: boolean; proof: OpenCodeExecutionProof | null; retired: boolean; failure: ProbeFailure | null; freshExecutionProofRequestId?: string
   ownerFailure?: RunOwnerFailure
@@ -32,14 +32,20 @@ type ProbeRecord = { sourceKey: string; binding: RunBinding; sessionID: string; 
   automaticReplacementUsed?: true }
 function parseProbeFailure(value: unknown): RunProbeFailure | null {
   if (value === null || value === undefined) return null // Existing records predate this field.
-  executionAssert(value === 'native_execution_failed' || value === 'native_execution_cancelled' || value === 'provider_free_quota_exhausted', 'probe_failure_invalid')
+  executionAssert(value === 'native_execution_failed' || value === 'native_execution_cancelled' ||
+    value === 'provider_free_quota_exhausted' || value === 'native_selected_authority_unavailable', 'probe_failure_invalid')
   return value
 }
 function parseStoredProbeFailure(value: unknown): ProbeFailure | null {
-  return value === 'native_owner_retired' || value === 'native_owner_not_started' ? value : parseProbeFailure(value)
+  return value === 'native_owner_retired' || value === 'native_owner_not_started' || value === 'native_input_not_submitted'
+    ? value : parseProbeFailure(value)
 }
 function probeFailureReason(record: ProbeRecord, providerID: string): string {
   const owner = record.ownerFailure, operation = owner?.operation
+  if (record.failure === 'native_input_not_submitted')
+    return 'The model check was not sent. Check the provider configuration and retry.'
+  if (record.failure === 'native_selected_authority_unavailable')
+    return 'The provider configuration or key changed or is unavailable. Check it and retry the model check.'
   if (record.failure !== 'native_owner_retired' || !owner) return String(record.failure)
   const reason = `native_owner_retired:${owner.category}` +
     (operation ? `:${operation.operation}:${operation.stage}:${operation.status ?? 'none'}` : '')
@@ -85,7 +91,7 @@ function parseRecord(value: unknown): ProbeRecord {
   executionAssert(row.automaticReplacementUsed === undefined || row.automaticReplacementUsed === true, 'probe_store_invalid')
   const failure = parseStoredProbeFailure(row.failure)
   // A retired or never-started owner settles only an original that never received
-  // input; every native execution failure belongs to a submitted original.
+  // input; every other failure belongs to an original whose submission was attempted.
   executionAssert(failure === 'native_owner_retired' || failure === 'native_owner_not_started' ? row.submitted === false && row.retired === true && !proof
     : !failure || row.submitted === true && !proof, 'probe_store_invalid')
   let ownerFailure: RunOwnerFailure | undefined
@@ -335,10 +341,10 @@ export async function resolveOpenCodeV2ExecutionProbe(envelope: BridgeEnvelope, 
             'run_control_connect_busy_timeout_expired', 'run_control_connect_idle_expired',
             'run_control_connect_no_listener_expired', 'run_deadline_expired',
             'run_operation_unknown', 'run_state_wall_deadline_expired'].includes(error.message))) throw error
-        return { state: 'failed' as const, proof: null, reason: `${original.failure}; probe_physical_cleanup_unknown` }
+        return { state: 'failed' as const, proof: null, reason: `${probeFailureReason(original, selection.model.providerID)}; probe_physical_cleanup_unknown` }
       }
       original.retired = true; await save(original)
-      return { state: 'failed' as const, proof: null, reason: original.failure }
+      return { state: 'failed' as const, proof: null, reason: probeFailureReason(original, selection.model.providerID) }
     }
     // A proven owner retirement before any input settles this original. Nothing is
     // stopped, removed or replayed here; only a later requested probe starts anew.
@@ -377,9 +383,28 @@ export async function resolveOpenCodeV2ExecutionProbe(envelope: BridgeEnvelope, 
       phase('model_send')
       assertDeadline()
       record.submitted = true; await save(record)
-      await requestOpenCodeV2Run(owner, { operation: 'send', memberId: 'probe', originalSessionId: record.sessionID, intent: record.intent },
+      const sent = await requestOpenCodeV2Run(owner, { operation: 'send', memberId: 'probe', originalSessionId: record.sessionID, intent: record.intent },
         Math.max(1, Math.min(30_000, deadline - Date.now())))
       assertDeadline()
+      // Only the original owner's explicit, identity-bound refusal proves that
+      // native invocation did not occur. A lost reply remains unknown and is
+      // observed without replay, as before.
+      if (sent.kind === 'send' && sent.admission.state === 'not_submitted') {
+        executionAssert(sent.admission.disposition === 'rejected' && sent.admission.complete === false &&
+          executionHash(sent.admission.identity) === executionHash(record.intent.identity) &&
+          sent.admission.authority.sessionID === record.sessionID &&
+          sent.admission.authority.teamId === record.binding.teamId && sent.admission.authority.runId === record.binding.runId,
+        'probe_original_intent_changed')
+        record.failure = 'native_input_not_submitted'; await save(record)
+        return await finishFailure(record)
+      }
+      if (sent.kind === 'send_refused') {
+        executionAssert(sent.disposition === 'not_reserved' && executionHash(sent.intent) === executionHash(record.intent) &&
+          sent.authority.sessionID === record.sessionID && sent.authority.teamId === record.binding.teamId &&
+          sent.authority.runId === record.binding.runId, 'probe_original_intent_changed')
+        record.failure = 'native_input_not_submitted'; await save(record)
+        return await finishFailure(record)
+      }
     }
     phase('model_observe')
     while (Date.now() < deadline) {

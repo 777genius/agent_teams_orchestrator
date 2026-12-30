@@ -113,6 +113,12 @@ export async function buildOpenCodeExpectedBehaviorEvidence(input: {
   } catch {
     throw new Error('OpenCode effective selected authentication is unavailable')
   }
+  const privateAuth = input.profile.managedAuthKdf
+  if (privateAuth && (privateAuth.version !== 1 || !/^[a-f0-9]{32}$/.test(privateAuth.salt)
+    || credential?.type !== 'api' || !input.profile.profileScope?.selectedAuthIdentity.startsWith('known:')
+    || !input.profile.managedAuthFingerprint || !input.profile.authoritySourceFingerprint)) {
+    throw new Error('OpenCode effective private authentication is unavailable')
+  }
   const unsigned = {
     canonicalProjectPathFingerprint: sha256(
       normalizeOpenCodeProjectIdentity(canonicalProjectPath, input.platform),
@@ -127,7 +133,12 @@ export async function buildOpenCodeExpectedBehaviorEvidence(input: {
       input.effectiveConfigFingerprint,
       'effective config fingerprint',
     ),
-    effectiveSelectedAuthFingerprint: nativeCursor
+    effectiveSelectedAuthFingerprint: privateAuth
+      ? sha256(JSON.stringify([SELECTED_AUTH_DOMAIN, 'private-auth-kdf-v1', modelProviderId,
+          requireFingerprint(input.profile.profileScope!.selectedAuthIdentity.slice(6), 'private selected auth identity'),
+          requireFingerprint(input.profile.managedAuthFingerprint!, 'private managed auth fingerprint'),
+          requireFingerprint(input.profile.authoritySourceFingerprint!, 'authority source fingerprint'), privateAuth.salt]))
+      : nativeCursor
       ? sha256(JSON.stringify([SELECTED_AUTH_DOMAIN, 'cursor-native-v1',
           requireFingerprint(input.profile.profileScope!.selectedAuthIdentity.replace(/^known:/, ''), 'native Cursor identity'),
           requireFingerprint(input.profile.authoritySourceFingerprint ?? '', 'authority source fingerprint')]))

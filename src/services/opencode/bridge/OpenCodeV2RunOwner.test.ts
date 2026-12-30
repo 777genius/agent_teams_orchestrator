@@ -20,6 +20,8 @@ import type { ExecutionLease } from '../host/OpenCodeV2ExecutionHost.js'
 import * as executionLifecycle from '../host/OpenCodeV2ExecutionLifecycle.js'
 import * as boundedFetch from '../transport/OpenCodeBoundedFetch.js'
 import { recordOpenCodeV2ProviderFailure } from '../execution/OpenCodeV2Diagnostics.js'
+import * as privateAuthority from '../host/OpenCodeV2PrivateAuthority.js'
+import * as probeProof from './OpenCodeV2ProbeProof.js'
 
 // These tests cross the real durable session/admission boundary with fake
 // native/lease ports. They neither import an official server nor mint a native
@@ -38,7 +40,7 @@ const intent: QueueIntent = { delivery: 'queue', identity: {
 }, input: { nativeInputID: 'msg_TESTinput', text: 'hello worker', resume: true } }
 
 async function fixture(options: { groupTools?: boolean; unknown?: boolean; foreignClient?: boolean; createUnknown?: boolean;
-  probe?: boolean; unattendedTeam?: boolean; promptBarrier?: Promise<void>; closeBarrier?: Promise<void>; permissionResources?: string[];
+  probe?: boolean; privateAuth?: boolean; unattendedTeam?: boolean; promptBarrier?: Promise<void>; closeBarrier?: Promise<void>; permissionResources?: string[];
   lifetimeMs?: number; twoMembers?: boolean; memberCount?: number; preparation?: () => void; startup?: () => void;
   graphValidations?: unknown[];
   leaseClose?: (deadline: number | undefined) => void;
@@ -86,6 +88,10 @@ async function fixture(options: { groupTools?: boolean; unknown?: boolean; forei
         homePath: root, tmpPath: root, xdgConfigHome: root, xdgDataHome: root, xdgCacheHome: root,
         managedAuthPath: path.join(root, 'data/opencode/auth.json'), sourceAuthPath: null, sourceAuthFingerprint: null,
         managedAuthFingerprint: createHash('sha256').update('{}').digest('hex'), authState: 'missing', env: {} } } }
+  }
+  if (options.privateAuth) {
+    const member = plan.members[0]!
+    plan = { ...plan, members: [{ ...member, profile: { ...member.profile, privateAuth: {} as never } }] }
   }
   if (options.twoMembers || options.memberCount) {
     const first = plan.members[0]!
@@ -1007,6 +1013,31 @@ describe('owner submission generation and prepared callback failures', () => {
   }, 15000)
 })
 
+
+test.skipIf(process.arch !== 'x64')('a branded private-source refusal settles probe evidence without claiming native non-submission', async () => {
+  const branded = await privateAuthority.assertOpenCodeV2PrivateAuthority({ privateAuth: { source: {} },
+    selection: { model: { providerID: 'test' } } } as never, Date.now() + 5000).catch(error => error)
+  let revoked = false
+  const mocked = spyOn(privateAuthority, 'assertOpenCodeV2PrivateAuthority').mockImplementation(async () => {
+    if (revoked) throw branded
+  })
+  const probe = spyOn(probeProof, 'captureOwnedV2ProbeAuthority').mockImplementation(async () => ({}) as never)
+  const f = await fixture({ probe: true, privateAuth: true })
+  try {
+    await f.owner.ready()
+    const sent = await f.owner.execute({ operation: 'send', ...f.selected, intent }, Date.now() + 5000)
+    expect(sent.kind).toBe('send')
+    expect((await (await f.store()).snapshot()).admissions[0]?.state).toBe('accepted')
+    revoked = true
+    expect(await f.owner.execute({ operation: 'probeEvidence', ...f.selected }, Date.now() + 5000)).toEqual({
+      kind: 'probeEvidence', proof: null, failure: 'native_selected_authority_unavailable',
+    })
+    mocked.mockImplementation(async () => { throw new Error('execution_selected_auth_changed') })
+    await expect(f.owner.execute({ operation: 'probeEvidence', ...f.selected }, Date.now() + 5000))
+      .rejects.toThrow('execution_selected_auth_changed')
+    expect(f.counters.prompted).toBe(1)
+  } finally { mocked.mockRestore(); probe.mockRestore(); await f.close() }
+}, 15000)
 
 test('probe readiness retains one original across a mutable cut and rejects unbranded faults', async () => {
   if (process.env.TEST_MUTABLE_READBACK_CHILD !== '1') {

@@ -45,6 +45,7 @@ let receiptControllers: unknown[] = []
 let launchConfig: Awaited<ReturnType<typeof mcp.resolveOpenCodeAppMcpLaunchConfig>> = {
   config: { type: 'remote', enabled: true, url: 'http://127.0.0.1:1/mcp' }, source: 'env-override' }
 let authContent = '{}\n'
+let privateAuthKdf: { version: 1; salt: string } | undefined
 let metadataAuthIdentity: OpenCodeProfileScope['selectedAuthIdentity'] = 'absent'
 const restores: { mockRestore(): void }[] = []
 const behavior = 'b'.repeat(64)
@@ -65,7 +66,7 @@ beforeEach(async () => {
   pin = '2.1.4'
   nativeSelectionCalls = 0; nativeReceiptCalls = 0; receiptControllers = []
   launchConfig = { config: { type: 'remote', enabled: true, url: 'http://127.0.0.1:1/mcp' }, source: 'env-override' }
-  authContent = '{}\n'; metadataAuthIdentity = 'absent'
+  authContent = '{}\n'; metadataAuthIdentity = 'absent'; privateAuthKdf = undefined
   root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'TEST-v2-unattended-')))
   project = path.join(root, 'project'); await mkdir(project)
   const env = { CLAUDE_MULTIMODEL_DATA_HOME: path.join(root, 'app-data'), CLAUDE_MULTIMODEL_CACHE_HOME: path.join(root, 'app-cache') }
@@ -75,9 +76,17 @@ beforeEach(async () => {
   // Only external selection/auth boundaries are fixtures. Profile documents,
   // proof construction and the production launch's hash comparison remain real.
   restores.push(spyOn(profiles, 'canonicalizeOpenCodeProjectPath').mockImplementation(async () => project),
-    spyOn(profiles, 'resolveOpenCodeProfileScope').mockImplementation(async () => scope),
+    spyOn(profiles, 'resolveOpenCodeProfileScope').mockImplementation(async () => ({ ...scope, selectedAuthIdentity: metadataAuthIdentity })),
     spyOn(profiles, 'materializeOpenCodeSelectedScopeAuth').mockImplementation(async (_scope, _project, authPath) => {
-      await writeFile(authPath, authContent, { mode: 0o600 }); return {}
+      await writeFile(authPath, authContent, { mode: 0o600 }); return privateAuthKdf ? { privateAuthKdf } : {}
+    }),
+    spyOn(profiles, 'captureOpenCodeSelectedLocalAuthority').mockImplementation(async () => {
+      if (!privateAuthKdf || !metadataAuthIdentity.startsWith('known:')) throw new Error('TEST private source unavailable')
+      const configPath = path.join(project, 'opencode.json')
+      return { version: 1 as const, home: root, projectPath: project, configPath, providerId: 'provider', reference: '{file:TEST-reference}',
+        kdf: privateAuthKdf, selectedAuthIdentity: metadataAuthIdentity as `known:${string}`,
+        keyMetadataFingerprint: 'c'.repeat(64),
+        sources: [{ path: configPath, fingerprint: 'b'.repeat(64) }, { path: path.join(project, 'opencode.jsonc'), fingerprint: null }] }
     }),
     spyOn(profiles, 'readOpenCodeSelectedScopeMetadata').mockImplementation(async () => ({ projectBehaviorFingerprint: behavior,
       behaviorSources: [], selectedAuthIdentity: metadataAuthIdentity, authoritySourceFingerprint: 'd'.repeat(64) })),
@@ -199,6 +208,46 @@ for (const version of ['2.1.4'] as const) test(`${version} absent selected auth 
   authContent = '{}\n'
   await expect(createOpenCodeV2PreparedMember(selection, native(), parent, member)).rejects.toThrow('run_selected_auth_changed')
 })
+test('selected private local key keeps KDF authority through prepared member and native attachment', async () => {
+  const selection = await inspectOpenCodeV2SourceAvailability(envelope())
+  const parent = path.join(root, 'profiles'); await mkdir(parent)
+  const key = 'TEST-private-key'
+  authContent = JSON.stringify({ provider: { type: 'api', key } })
+  privateAuthKdf = { version: 1, salt: '0123456789abcdeffedcba9876543210' }
+  metadataAuthIdentity = `known:${'a'.repeat(64)}`
+  const prepared = await createOpenCodeV2PreparedMember({ ...selection,
+    scope: { ...selection.scope, selectedAuthIdentity: metadataAuthIdentity } }, native(), parent,
+  { teamId: 'TEST-team', runId: 'TEST-run', memberId: 'worker' })
+  expect(prepared.profile.authSha256).toBeUndefined()
+  expect(prepared.profile.privateAuth?.kdf).toEqual(privateAuthKdf)
+  expect(prepared.prepared.managedAuthKdf).toEqual(privateAuthKdf)
+  expect(prepared.prepared.managedAuthFingerprint).toBe(prepared.profile.privateAuth?.fingerprint)
+  expect(prepared.prepared.managedAuthFingerprint).not.toBe(digest(authContent))
+  expect(JSON.stringify([prepared.profile, prepared.prepared])).not.toContain(key)
+  const location = { directory: project }
+  let posts = 0
+  await attachOpenCodeV2SelectedKey(prepared.profile, {
+    providers: async () => ({ location, data: [{ id: 'provider', integrationID: 'TEST-integration' }] }),
+    integration: async () => ({ location, data: { id: 'TEST-integration', methods: [{ type: 'key' }],
+      connections: posts ? [{ type: 'credential', id: 'cred_TESTselected' }] : [] } }),
+    connect: async (_id, actual) => { expect(actual).toBe(key); posts++ },
+  })
+  expect(posts).toBe(1)
+}, 20000)
+test('unqualified private local owner refuses before spawn and permits owned cleanup', async () => {
+  authContent = JSON.stringify({ provider: { type: 'api', key: 'TEST-private-key' } })
+  privateAuthKdf = { version: 1, salt: '0123456789abcdeffedcba9876543210' }
+  metadataAuthIdentity = `known:${'a'.repeat(64)}`
+  const request = envelope(), selection = await inspectOpenCodeV2SourceAvailability(request)
+  const plan = await launchPlans.buildOpenCodeV2InternalRunPlan(selection, request.body, 'TEST-controller')
+  let failure: unknown
+  try { await launchExplicitOpenCodeV2Run(plan) } catch (error) { failure = error }
+  expect(failure).toBeInstanceOf(Error)
+  expect((failure as Error).message).toBe('run_private_local_auth_unsupported')
+  expect(runOwners.readOpenCodeV2RunNotStartedFailure(failure)?.bindingHash).toBe(executionHash(plan.binding))
+  await launchPlans.removeOpenCodeV2UnstartedPlanProfiles(plan)
+  await expect(lstat(plan.members[0]!.profile.root)).rejects.toThrow()
+}, 20000)
 for (const version of ['2.0.0', '2.0.32'] as const) test(`${version} refuses unqualified launch selection before receipt creation`, async () => {
   pin = version
   await expect(inspectOpenCodeV2SourceAvailability(envelope())).rejects.toThrow('opencode_v2_version_unqualified')
@@ -733,6 +782,73 @@ function countLaunches() {
   }))
   return counter
 }
+
+for (const refusalKind of ['not_submitted', 'not_reserved'] as const) test(`a ${refusalKind} probe reports a useful refusal and never replays its input`, async () => {
+  const f = await originalProbe(false)
+  const operations: string[] = []
+  let cleanupConfirmed = false
+  restores.push(spyOn(controls, 'discoverOpenCodeV2Run').mockImplementation(async () => ({ binding: f.binding }) as never),
+    spyOn(controls, 'awaitOpenCodeV2RunMemberReadiness').mockImplementation(async () => ({ state: 'accepted' }) as never),
+    spyOn(controls, 'requestOpenCodeV2Run').mockImplementation(async (_owner, request): Promise<RunControlResult> => {
+      operations.push(request.operation)
+      if (request.operation === 'send') {
+        const authority = { sessionID: 'ses_TESTowner', teamId: f.binding.teamId, runId: f.binding.runId }
+        return refusalKind === 'not_reserved'
+          ? { kind: 'send_refused', disposition: 'not_reserved', authority, intent: f.intent } as never
+          : { kind: 'send', turn: null, admission: { state: 'not_submitted', disposition: 'rejected',
+              complete: false, identity: f.intent.identity, authority } } as never
+      }
+      expect(request.operation).toBe('stop')
+      return cleanupConfirmed ? { kind: 'stop', state: 'stopped', ownerRetired: true, members: [{ memberId: 'probe', errors: [],
+        cleanup: { scopeClosed: true, processRetired: true, descendantsRetired: true, pid: 101,
+          birth: { format: 'linux-start-ticks', value: 'TEST-birth', bootId: 'TEST-boot' } } }] }
+        : { kind: 'stop', state: 'cleanup_unknown', ownerRetired: false, members: [] }
+    }))
+  const reason = 'The model check was not sent. Check the provider configuration and retry.'
+  expect(await probes.resolveOpenCodeV2ExecutionProbe(f.request, f.selection, true)).toEqual({
+    state: 'failed', proof: null, reason: `${reason}; probe_physical_cleanup_unknown`,
+  })
+  expect(JSON.parse(await readFile(f.file, 'utf8'))).toMatchObject({ submitted: true, retired: false, failure: 'native_input_not_submitted' })
+  cleanupConfirmed = true
+  expect(await probes.resolveOpenCodeV2ExecutionProbe(f.request, f.selection, true)).toEqual({ state: 'failed', proof: null, reason })
+  expect(JSON.parse(await readFile(f.file, 'utf8'))).toMatchObject({ submitted: true, retired: true, failure: 'native_input_not_submitted' })
+  expect(await probes.resolveOpenCodeV2ExecutionProbe(f.request, f.selection, true)).toEqual({ state: 'failed', proof: null, reason })
+  expect(operations).toEqual(['send', 'stop', 'stop'])
+}, 30000)
+
+test('a foreign unsubmitted receipt cannot settle the original probe', async () => {
+  const f = await originalProbe(false)
+  restores.push(spyOn(controls, 'discoverOpenCodeV2Run').mockImplementation(async () => ({ binding: f.binding }) as never),
+    spyOn(controls, 'awaitOpenCodeV2RunMemberReadiness').mockImplementation(async () => ({ state: 'accepted' }) as never),
+    spyOn(controls, 'requestOpenCodeV2Run').mockImplementation(async (_owner, request): Promise<RunControlResult> => {
+      expect(request.operation).toBe('send')
+      return { kind: 'send', turn: null, admission: { state: 'not_submitted', disposition: 'rejected', complete: false,
+        identity: { ...f.intent.identity, requestId: 'TEST-foreign' },
+        authority: { sessionID: 'ses_TESTowner', teamId: f.binding.teamId, runId: f.binding.runId } } } as never
+    }))
+  await expect(probes.resolveOpenCodeV2ExecutionProbe(f.request, f.selection, true)).rejects.toThrow('probe_original_intent_changed')
+  expect(JSON.parse(await readFile(f.file, 'utf8'))).toMatchObject({ submitted: true, retired: false, failure: null, proof: null })
+}, 30000)
+
+test('selected authority loss after native admission retires the original without claiming non-submission', async () => {
+  const f = await originalProbe(true), operations: string[] = []
+  restores.push(spyOn(controls, 'discoverOpenCodeV2Run').mockImplementation(async () => ({ binding: f.binding }) as never),
+    spyOn(controls, 'requestOpenCodeV2Run').mockImplementation(async (_owner, request): Promise<RunControlResult> => {
+      operations.push(request.operation)
+      if (request.operation === 'permissions') return { kind: 'permissions', requests: [] }
+      if (request.operation === 'probeEvidence') return { kind: 'probeEvidence', proof: null, failure: 'native_selected_authority_unavailable' }
+      expect(request.operation).toBe('stop')
+      return { kind: 'stop', state: 'stopped', ownerRetired: true, members: [{ memberId: 'probe', errors: [],
+        cleanup: { scopeClosed: true, processRetired: true, descendantsRetired: true, pid: 101,
+          birth: { format: 'linux-start-ticks', value: 'TEST-birth', bootId: 'TEST-boot' } } }] }
+    }))
+  const reason = 'The provider configuration or key changed or is unavailable. Check it and retry the model check.'
+  expect(await probes.resolveOpenCodeV2ExecutionProbe(f.request, f.selection, true)).toEqual({ state: 'failed', proof: null, reason })
+  expect(JSON.parse(await readFile(f.file, 'utf8'))).toMatchObject({ submitted: true, retired: true,
+    failure: 'native_selected_authority_unavailable', proof: null })
+  expect(await probes.resolveOpenCodeV2ExecutionProbe(f.request, f.selection, true)).toEqual({ state: 'failed', proof: null, reason })
+  expect(operations).toEqual(['permissions', 'probeEvidence', 'stop'])
+}, 30000)
 
 test.skipIf(!posix || openCodeV2LaunchRefusal('2.1.4') !== null)('an owner-retired unsubmitted probe settles with the owner cause; without a fresh request only one replacement starts', async () => {
   const f = await originalProbe(false)
