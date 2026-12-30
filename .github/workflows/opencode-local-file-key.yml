@@ -23,6 +23,8 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.2
@@ -70,14 +72,14 @@ jobs:
             $password = ConvertTo-SecureString ([guid]::NewGuid().ToString('N') + 'aB3!') -AsPlainText -Force
             New-LocalUser -Name $name -Password $password -PasswordNeverExpires | Out-Null
             $account = "$env:COMPUTERNAME\$name"
-            New-Item -ItemType Directory -Path "$root/tmp", "$root/home" -Force | Out-Null
+            New-Item -ItemType Directory -Path "$root/tmp", "$root/home", "$root/v2" -Force | Out-Null
             & icacls $root /inheritance:r /grant "${account}:(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
             if ($LASTEXITCODE -ne 0) { throw 'Failed to prepare TEST user directory ACL' }
             Set-ItemProperty $key -Name AllowDevelopmentWithoutDevLicense -Value 0
             $quote = { param($value) "'" + $value.Replace("'", "''") + "'" }
             $bun = "$root/bun.exe"
             $native = "$root/opencode.exe"
-            $nativeV2 = "$root/opencode-v2.exe"
+            $nativeV2 = "$root/v2/opencode.exe"
             Copy-Item (Get-Command bun).Source $bun
             Copy-Item "$env:RUNNER_TEMP/TEST-opencode-v1/node_modules/opencode-windows-x64/bin/opencode.exe" $native
             Copy-Item "$env:RUNNER_TEMP/TEST-opencode-v2/node_modules/@opencode/cli-windows-x64/bin/opencode.exe" $nativeV2
