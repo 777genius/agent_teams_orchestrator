@@ -16,7 +16,7 @@ jobs:
   local-file-key:
     name: Local file key (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -39,6 +39,14 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: npm install --prefix "$env:RUNNER_TEMP/TEST-opencode-v1" --no-audit --no-fund --ignore-scripts opencode-ai@1.19.6
+      - name: Install the qualified native V2 fixture and isolate its graph
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          npm install --prefix "$env:RUNNER_TEMP/TEST-opencode-v2" --no-audit --no-fund --ignore-scripts @opencode/cli-windows-x64@2.1.4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          bun scripts/opencode-v2/ensure-graph-isolation.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test native V1 with an authenticated local provider
         if: runner.os == 'Windows'
         shell: pwsh
@@ -49,7 +57,7 @@ jobs:
           Write-Host "Native V1 fixture: elevated=$elevated developerMode=$developer"
           $env:ISSUE1316_NATIVE_V1 = "$env:RUNNER_TEMP/TEST-opencode-v1/node_modules/opencode-windows-x64/bin/opencode.exe"
           bun test --timeout 90000 src/services/opencode/OpenCodeLocalLegacyCredentialBridge.native-e2e.test.ts
-      - name: Test native V1 without elevation or Developer Mode
+      - name: Test native V1, V2 and junctions without elevation or Developer Mode
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -62,26 +70,35 @@ jobs:
             $password = ConvertTo-SecureString ([guid]::NewGuid().ToString('N') + 'aB3!') -AsPlainText -Force
             New-LocalUser -Name $name -Password $password -PasswordNeverExpires | Out-Null
             $account = "$env:COMPUTERNAME\$name"
-            New-Item -ItemType Directory -Path "$root/tmp" -Force | Out-Null
+            New-Item -ItemType Directory -Path "$root/tmp", "$root/home" -Force | Out-Null
             & icacls $root /inheritance:r /grant "${account}:(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
             if ($LASTEXITCODE -ne 0) { throw 'Failed to prepare TEST user directory ACL' }
             Set-ItemProperty $key -Name AllowDevelopmentWithoutDevLicense -Value 0
             $quote = { param($value) "'" + $value.Replace("'", "''") + "'" }
             $bun = "$root/bun.exe"
             $native = "$root/opencode.exe"
+            $nativeV2 = "$root/opencode-v2.exe"
             Copy-Item (Get-Command bun).Source $bun
             Copy-Item "$env:RUNNER_TEMP/TEST-opencode-v1/node_modules/opencode-windows-x64/bin/opencode.exe" $native
+            Copy-Item "$env:RUNNER_TEMP/TEST-opencode-v2/node_modules/@opencode/cli-windows-x64/bin/opencode.exe" $nativeV2
             $script = @(
               '$ErrorActionPreference = ''Stop'''
               '$env:TMP = ' + (& $quote "$root/tmp")
               '$env:TEMP = ' + (& $quote "$root/tmp")
+              '$env:HOME = ' + (& $quote "$root/home")
+              '$env:USERPROFILE = ' + (& $quote "$root/home")
+              '$env:PATH = ' + (& $quote "$root;$env:PATH")
               '$env:ISSUE1316_NATIVE_V1 = ' + (& $quote $native)
+              '$env:TEST_OPENCODE_V2_NATIVE_BINARY = ' + (& $quote $nativeV2)
+              '$env:TEST_LOCAL_FILE_KEY = ''1'''
               '$principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())'
               'if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw ''TEST process is elevated'' }'
               "if ((Get-ItemProperty '$key' -Name AllowDevelopmentWithoutDevLicense).AllowDevelopmentWithoutDevLicense -ne 0) { throw 'Developer Mode is enabled' }"
               'Write-Host ''Native V1 fixture: elevated=False developerMode=0'''
               'Set-Location ' + (& $quote $env:GITHUB_WORKSPACE)
-              '& ' + (& $quote $bun) + ' test --timeout 90000 src/services/opencode/OpenCodeLocalLegacyCredentialBridge.native-e2e.test.ts'
+              '& ' + (& $quote $bun) + ' test --timeout 90000 src/services/opencode/OpenCodeLocalLegacyCredentialBridge.native-e2e.test.ts src/services/opencode/OpenCodeProfileSymlink.test.ts'
+              'if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }'
+              '& ' + (& $quote $bun) + ' scripts/opencode-v2-team-native-e2e.ts'
               'exit $LASTEXITCODE'
             )
             $scriptPath = "$root/native-test.ps1"

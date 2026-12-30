@@ -16,7 +16,7 @@ import { pathToFileURL } from 'node:url'
 const repo = process.env.TEST_RUNTIME_REPO ?? path.resolve(import.meta.dir, '..')
 const binary = process.env.TEST_OPENCODE_V2_NATIVE_BINARY
 assert(binary && path.isAbsolute(binary), 'Set TEST_OPENCODE_V2_NATIVE_BINARY to a genuine supported CLI')
-assert.equal(process.platform, 'linux', 'This opt-in lane verifies Linux process-group retirement')
+assert(['linux', 'win32'].includes(process.platform), 'This opt-in lane verifies Linux and Windows process retirement')
 const load = (relative: string) => import(pathToFileURL(path.join(repo, relative)).href)
 const localFileKey = process.env.TEST_LOCAL_FILE_KEY === '1'
 const modelId = localFileKey ? 'local-lab/model' : 'opencode/big-pickle', upstreamModel = 'TEST-team-native-upstream'
@@ -27,6 +27,23 @@ const read = (file: string) => readFile(file, 'utf8').then(JSON.parse)
 // or PID alone as the oracle. An unreadable live process is unknown, never gone.
 async function readKernelProcess(pid: number) {
   assert(Number.isSafeInteger(pid) && pid > 0)
+  if (process.platform === 'win32') {
+    // The independently queried creation time distinguishes a retired process
+    // from a new process that happens to reuse its PID.
+    const powershell = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32',
+      'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    const script = `$p=Get-Process -Id ${pid} -ErrorAction SilentlyContinue; if ($p) { [Console]::Write($p.StartTime.ToUniversalTime().Ticks) }`
+    const child = Bun.spawn([powershell, '-NoProfile', '-NonInteractive', '-Command', script], { stdout: 'pipe', stderr: 'pipe' })
+    const timer = setTimeout(() => child.kill(), 10000)
+    try {
+      const [code, output] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()])
+      assert.equal(code, 0, 'Windows process identity observation must complete')
+      const ticks = output.trim()
+      if (!ticks) return null
+      assert.match(ticks, /^\d+$/)
+      return { pid, startTicks: ticks, bootId: 'windows-process-creation', state: 'R' }
+    } finally { clearTimeout(timer) }
+  }
   let stat: string
   try { stat = await readFile(`/proc/${pid}/stat`, 'utf8') }
   catch (error) {
