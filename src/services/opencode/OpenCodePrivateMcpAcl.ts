@@ -144,9 +144,12 @@ export const runWindowsMcpAclScript: WindowsAclRunner = (script) => {
 };
 
 export async function runWindowsMcpAclScriptAsync(script: string): Promise<string> {
-  const { executable, args, options } = windowsMcpAclCommand(script);
-  const { stdout } = await execFileAsync(executable, args, options);
-  return stdout;
+  const start = Date.now();
+  try {
+    const { executable, args, options } = windowsMcpAclCommand(script);
+    const { stdout } = await execFileAsync(executable, args, options);
+    return stdout;
+  } finally { process.stderr.write('TEST_ACL_MS=' + (Date.now() - start) + '\n'); }
 }
 
 /** Read effective filesystem ACLs; failure/malformed output fails closed. No credential is passed to a process. */
@@ -201,5 +204,35 @@ export async function assertWindowsMcpAncestryAsync(paths: string[]): Promise<vo
     validateWindowsMcpAncestryReply(paths, await runWindowsMcpAclScriptAsync(windowsMcpAncestryScript(paths)));
   } catch {
     throw new Error('Cursor MCP ancestor ACL is not private and owner controlled');
+  }
+}
+
+/** Validate one ordered, metadata-only observation of the ancestors and leaf. */
+export function validateWindowsCredentialPathReply(paths: readonly string[], file: string, output: string): void {
+  const parsed: unknown = JSON.parse(output);
+  const records = Array.isArray(parsed) ? parsed : [parsed];
+  const expected = [...paths, file];
+  if (!paths.length || records.length !== expected.length) throw new Error('Invalid credential ACL observation');
+  let userSid: string | undefined;
+  for (const [index, value] of records.entries()) {
+    if (!value || typeof value !== 'object' || value.path !== expected[index]) throw new Error('Invalid credential ACL observation');
+    const snapshot = value as WindowsAclSnapshot;
+    if (userSid !== undefined && snapshot.userSid !== userSid) throw new Error('Invalid credential ACL identity');
+    userSid = snapshot.userSid;
+    if (index < paths.length) validateWindowsAncestorAcl(snapshot);
+    if (index === 0 || index === paths.length) validateWindowsAcl(snapshot);
+  }
+}
+
+/** Batch one leaf and its ancestry without passing credential contents to PowerShell. */
+export async function assertWindowsCredentialPathAclsAsync(paths: readonly string[], file: string): Promise<void> {
+  try {
+    const entry = (value: string, directory: boolean) =>
+      `@{p='${value.replace(/'/g, "''")}';d=$${directory ? 'true' : 'false'}}`;
+    const entries = [...paths.map(value => entry(value, true)), entry(file, false)].join(',');
+    const script = `$u=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; @(${entries}) | ForEach-Object { $p=$_.p; $a=if ($_.d) { [System.IO.Directory]::GetAccessControl($p) } else { [System.IO.File]::GetAccessControl($p) }; @{path=$p;userSid=$u;ownerSid=$a.GetOwner([System.Security.Principal.SecurityIdentifier]).Value;rules=@($a.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier]) | ForEach-Object { @{sid=$_.IdentityReference.Value;type=$_.AccessControlType.ToString();rights=[long]$_.FileSystemRights;inheritOnly=[bool]($_.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly)} })} } | ConvertTo-Json -Compress -Depth 5`;
+    validateWindowsCredentialPathReply(paths, file, await runWindowsMcpAclScriptAsync(script));
+  } catch {
+    throw new Error('Credential path ACL is not private and owner controlled');
   }
 }

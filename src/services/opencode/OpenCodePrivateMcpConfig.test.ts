@@ -4,7 +4,7 @@ import { chmod, chown, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath,
 import os from 'node:os'
 import path from 'node:path'
 
-import { assertPrivateWindowsAclAsync, validateWindowsAcl, validateWindowsAncestorAcl, runWindowsMcpAclScriptAsync } from './OpenCodePrivateMcpAcl.js'
+import { assertPrivateWindowsAclAsync, validateWindowsAcl, validateWindowsAncestorAcl, validateWindowsCredentialPathReply, runWindowsMcpAclScriptAsync } from './OpenCodePrivateMcpAcl.js'
 import * as lockfile from '../../utils/lockfile.js'
 import { publishPrivateCursorMcpConfig } from './OpenCodePrivateMcpConfig.js'
 
@@ -184,6 +184,30 @@ test('Windows ancestor policy permits system roots and readers but refuses forei
       { sid: 'S-1-1-0', type: 'Allow', rights, inheritOnly: false }] })).toThrow()
   }
   expect(() => validateWindowsAncestorAcl({ ...base, ownerSid: 'S-1-5-21-1-2-3-1002' })).toThrow()
+})
+
+test('batched Windows credential ACLs bind every ancestor and private leaf in order', () => {
+  const userSid = 'S-1-5-21-1-2-3-1001'
+  const paths = ['C:\\TEST\\credentials', 'C:\\TEST', 'C:\\']
+  const file = 'C:\\TEST\\credentials\\key'
+  const privateRules = [{ sid: userSid, type: 'Allow', rights: 2032127, inheritOnly: false }]
+  const base = [...paths, file].map(path => ({ path, userSid, ownerSid: userSid, rules: [...privateRules] }))
+  const validate = (records: unknown) => validateWindowsCredentialPathReply(paths, file, JSON.stringify(records))
+  expect(() => validate(base)).not.toThrow()
+  for (const index of [0, 3]) {
+    const records = structuredClone(base)
+    records[index]!.rules.push({ sid: 'S-1-1-0', type: 'Allow', rights: 1, inheritOnly: false })
+    expect(() => validate(records)).toThrow()
+  }
+  const writableAncestor = structuredClone(base)
+  writableAncestor[1]!.rules.push({ sid: 'S-1-1-0', type: 'Allow', rights: 2, inheritOnly: false })
+  expect(() => validate(writableAncestor)).toThrow()
+  const mismatchedUser = structuredClone(base)
+  mismatchedUser[2]!.userSid = 'S-1-5-21-1-2-3-1002'
+  expect(() => validate(mismatchedUser)).toThrow()
+  expect(() => validate([base[1], base[0], base[2], base[3]])).toThrow()
+  expect(() => validate(base.slice(0, -1))).toThrow()
+  expect(() => validateWindowsCredentialPathReply(paths, file, '{')).toThrow()
 })
 
 test.skipIf(process.platform !== 'darwin')('rejects actual macOS allow ACLs despite private mode bits', async () => {

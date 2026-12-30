@@ -3,7 +3,7 @@ import { lstat, open, realpath } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import type { BigIntStats } from 'node:fs'
-import { assertPrivateWindowsAclAsync, assertSafeDarwinMcpAclAsync, assertWindowsMcpAncestryAsync } from './OpenCodePrivateMcpAcl.js'
+import { assertPrivateWindowsAclAsync, assertSafeDarwinMcpAclAsync, assertWindowsCredentialPathAclsAsync, assertWindowsMcpAncestryAsync } from './OpenCodePrivateMcpAcl.js'
 
 const PREFIX = '{file:~/.config/opencode/agent-teams-credentials/'
 const MAX_BYTES = 32 * 1024
@@ -11,7 +11,7 @@ const failure = () => new Error('OpenCode selected local credential is unavailab
 const directoryIdentity = (stat: BigIntStats) => [stat.dev, stat.ino, stat.mode, stat.uid].join(':')
 
 /** Check the whole path, including named ACLs, before publishing or reading a key. */
-export async function assertOpenCodeLocalCredentialAncestry(directory: string): Promise<readonly string[]> {
+export async function assertOpenCodeLocalCredentialAncestry(directory: string, windowsFile?: string): Promise<readonly string[]> {
   const paths = [directory]
   while (dirname(paths[paths.length - 1]!) !== paths[paths.length - 1]) paths.push(dirname(paths[paths.length - 1]!))
   const identities: string[] = []
@@ -33,7 +33,10 @@ export async function assertOpenCodeLocalCredentialAncestry(directory: string): 
       if (unsafe && !stats.slice(index + 1).some(privateBarrier)) throw failure()
     }
   }
-  if (process.platform === 'win32') await assertWindowsMcpAncestryAsync(paths)
+  if (process.platform === 'win32') {
+    if (windowsFile) await assertWindowsCredentialPathAclsAsync(paths, windowsFile)
+    else await assertWindowsMcpAncestryAsync(paths)
+  }
   else if (process.platform === 'darwin') {
     for (const [index, ancestor] of paths.entries()) {
       const stat = stats[index]!
@@ -93,11 +96,14 @@ export async function captureOpenCodeLocalCredentialFile(input: {
         directories.push(directoryIdentity(stat))
       }
       const file = join(directory, name)
-      const ancestorIdentities = await assertOpenCodeLocalCredentialAncestry(directory)
+      // Bind the leaf identity before and after the batched Windows ACL read.
+      const beforeAcl = process.platform === 'win32' ? await lstat(file, { bigint: true }) : undefined
+      const ancestorIdentities = await assertOpenCodeLocalCredentialAncestry(directory, beforeAcl ? file : undefined)
       const before = await lstat(file, { bigint: true })
       if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1n || before.size < 1n || before.size > BigInt(MAX_BYTES)
-        || process.platform !== 'win32' && (before.uid !== BigInt(process.getuid!()) || (before.mode & 0o077n) !== 0n)) throw failure()
-      await assertOpenCodeLocalCredentialFileAcl(file)
+        || process.platform !== 'win32' && (before.uid !== BigInt(process.getuid!()) || (before.mode & 0o077n) !== 0n)
+        || beforeAcl && identity(beforeAcl) !== identity(before)) throw failure()
+      if (process.platform !== 'win32') await assertOpenCodeLocalCredentialFileAcl(file)
       const handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
       try {
         const opened = await handle.stat({ bigint: true })
@@ -113,10 +119,10 @@ export async function captureOpenCodeLocalCredentialFile(input: {
         const after = await handle.stat({ bigint: true })
         const current = await lstat(file, { bigint: true })
         if (BigInt(bytes.length) !== before.size || identity(after) !== identity(before) || identity(current) !== identity(before)) throw failure()
-        await assertOpenCodeLocalCredentialFileAcl(file)
+        if (process.platform !== 'win32') await assertOpenCodeLocalCredentialFileAcl(file)
+        const currentAncestors = await assertOpenCodeLocalCredentialAncestry(directory, process.platform === 'win32' ? file : undefined)
         if (identity(await handle.stat({ bigint: true })) !== identity(before)
           || identity(await lstat(file, { bigint: true })) !== identity(before)) throw failure()
-        const currentAncestors = await assertOpenCodeLocalCredentialAncestry(directory)
         if (currentAncestors.length !== ancestorIdentities.length
           || currentAncestors.some((value, index) => value !== ancestorIdentities[index])) throw failure()
         for (const index of [0, 1, 2]) {
