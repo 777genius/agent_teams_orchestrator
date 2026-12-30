@@ -199,7 +199,7 @@ jobs:
               '  Set-Location ' + (& $quote $env:GITHUB_WORKSPACE)
               '  & ' + (& $quote $bun) + ' test --timeout 180000 src/services/opencode/OpenCodeLocalLegacyCredentialBridge.native-e2e.test.ts'
               '  if ($LASTEXITCODE -ne 0) { throw "Native V1 llama.cpp test failed: $LASTEXITCODE" }'
-              '} finally { if (!$server.HasExited) { Stop-Process -Id $server.Id -Force }; $server.WaitForExit() }'
+              '} finally { if (!$server.HasExited) { $server.Kill() }; $server.WaitForExit() }'
             )
             $scriptPath = "$root/llama-test.ps1"
             Set-Content -Path $scriptPath -Value $script
