@@ -3605,6 +3605,26 @@ export class OpenCodeProfileManager {
         readOpenCodeGlobalManagedRuntimePreferences(managedPaths.data),
       ]).then(value => `known:${hashString(JSON.stringify(value))}` as const).catch(() => 'error' as const),
     ])
+    if (snapshot?.localCredentialFile) {
+      if (snapshot.projectPath !== projectPath || !isDeepStrictEqual(snapshot.scopeIdentity, buildScopeIdentity(policy.scope)))
+        throw new Error('OpenCode selected catalog scope changed')
+      const current = await resolveOpenCodeProfileScope({ projectPath, purpose: 'catalog',
+        selectedModel: `${policy.scope.providerId}/catalog`, env: runtimeEnv, cacheSnapshot: false })
+      if (!isDeepStrictEqual(current, policy.scope)) throw new Error('OpenCode selected catalog source changed')
+      await snapshot.localCredentialFile.assertCurrent()
+      // The file route never copies an auth-store credential. A conflicting or
+      // unreadable managed entry must not be disguised as the file authority.
+      if (managed !== 'absent') return { source: policy.scope.selectedAuthIdentity, managed, preferences }
+      const managedHome = path.join(managedPaths.data, 'opencode', 'profiles', profileRootKey, 'home')
+      const homeStat = await lstat(managedHome).catch(error => {
+        if (getErrnoCode(error) === 'ENOENT') return null
+        throw error
+      })
+      if (!homeStat) return { source: policy.scope.selectedAuthIdentity, managed: 'absent', preferences }
+      if (!homeStat.isDirectory() || homeStat.isSymbolicLink()) throw new Error('OpenCode selected catalog profile unavailable')
+      await assertOpenCodeLocalLegacyCredentialBridge(managedHome, policy.scope.providerId, snapshot.localCredentialFile)
+      return { source: policy.scope.selectedAuthIdentity, managed: policy.scope.selectedAuthIdentity, preferences }
+    }
     return { source: source.identity, managed, preferences }
   }
 

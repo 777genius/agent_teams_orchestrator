@@ -1,9 +1,21 @@
 import { expect, test } from 'bun:test'
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { OpenCodeProfileManager, resolveOpenCodeProfileScope } from './OpenCodeProfileManager.js'
+
+// Catalog's owned launch image has read-only directories. Restore write access
+// only inside this test root; never follow a link while preparing cleanup.
+async function removeTestRoot(root: string): Promise<void> {
+  const visit = async (directory: string): Promise<void> => {
+    await chmod(directory, 0o700)
+    for (const entry of await readdir(directory, { withFileTypes: true }))
+      if (entry.isDirectory()) await visit(join(directory, entry.name))
+  }
+  await visit(root)
+  await rm(root, { recursive: true, force: true })
+}
 
 test.skipIf(!process.env.ISSUE1316_NATIVE_V1)('native V1 reads the selected legacy key through the isolated managed HOME', async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'TEST-1316-v1-managed-')))
@@ -58,5 +70,23 @@ test.skipIf(!process.env.ISSUE1316_NATIVE_V1)('native V1 reads the selected lega
         .toEqual({ code: 0, authorized: true, rejected: 0, replied: true, errors: true })
       expect(JSON.stringify(profile)).not.toContain('TEST-ONLY-key')
     } finally { clearTimeout(timer) }
-  } finally { server.stop(true); await rm(root, { recursive: true, force: true }) }
+    // Catalog discovery must use the same selected file authority, even when
+    // the unrelated auth store contains a different key for this provider.
+    const catalog = Bun.spawn([process.execPath, join(import.meta.dir, '../../entrypoints/cli.tsx'),
+      'runtime', 'providers', 'models', '--runtime', 'opencode', '--provider', 'local-lab', '--json'], {
+      cwd: project, env: { ...process.env, ...env, CLAUDE_MULTIMODEL_OPENCODE_BIN_PATH: process.env.ISSUE1316_NATIVE_V1!,
+        OPENCODE_DISABLE_MODELS_FETCH: 'true', OPENCODE_DISABLE_AUTOUPDATE: 'true', OPENCODE_DISABLE_SHARE: 'true' },
+      stdout: 'pipe', stderr: 'pipe',
+    })
+    const catalogTimer = setTimeout(() => catalog.kill(), 60000)
+    try {
+      const [code, output] = await Promise.all([catalog.exited, new Response(catalog.stdout).text(), new Response(catalog.stderr).text()])
+      expect(code).toBe(0)
+      const result = JSON.parse(output) as { models: { providerId: string; catalogState: string; models: { modelId: string }[] } }
+      expect(result.models).toMatchObject({ providerId: 'local-lab', catalogState: 'fresh' })
+      expect(result.models.models.some(model => model.modelId === 'local-lab/model')).toBe(true)
+      expect(output).not.toContain('TEST-ONLY-key')
+      expect(output).not.toContain('TEST-OTHER-key')
+    } finally { clearTimeout(catalogTimer) }
+  } finally { server.stop(true); await removeTestRoot(root) }
 }, 180000)

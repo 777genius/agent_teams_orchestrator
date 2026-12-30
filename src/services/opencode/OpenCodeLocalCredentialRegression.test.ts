@@ -269,3 +269,48 @@ test.each([['local-lab', false], ['Local-Lab', false], ['local-lab', true]] as c
     expect((await refresh()).scopeToken).not.toBe(scope.scopeToken)
   } finally { await rm(root, { recursive: true, force: true }) }
 })
+
+test.each(['absolute', 'legacy'] as const)('V1 catalog tracks the selected %s file key before and after profile preparation', async spelling => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'TEST-issue1316-v1-catalog-')))
+  try {
+    const home = join(root, 'home'), project = join(root, 'project')
+    const directory = join(home, '.config', 'opencode', 'agent-teams-credentials')
+    await mkdir(directory, { recursive: true, mode: 0o700 }); await mkdir(project)
+    const config = join(home, '.config', 'opencode', 'opencode.json')
+    const hash = createHash('sha256').update(config).digest('hex').slice(0, 16)
+    const name = `local-lab-${hash}-${randomUUID()}.key`, file = join(directory, name)
+    await writeFile(file, 'TEST-catalog-key', { mode: 0o600 })
+    const reference = spelling === 'absolute' ? `{file:${file}}` : `{file:~/.config/opencode/agent-teams-credentials/${name}}`
+    await writeFile(config, JSON.stringify({ provider: { 'local-lab': { npm: '@ai-sdk/openai-compatible',
+      options: { baseURL: 'http://127.0.0.1:19131/v1', apiKey: reference }, models: { model: {} } } } }))
+    const env = { HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, '.config'), XDG_DATA_HOME: join(root, 'data'),
+      XDG_CACHE_HOME: join(root, 'cache'), CLAUDE_MULTIMODEL_DATA_HOME: join(root, 'runtime-data'),
+      CLAUDE_MULTIMODEL_CACHE_HOME: join(root, 'runtime-cache') }
+    await mkdir(join(env.XDG_DATA_HOME, 'opencode'), { recursive: true })
+    await writeFile(join(env.XDG_DATA_HOME, 'opencode', 'auth.json'), JSON.stringify({ 'local-lab': { type: 'api', key: 'TEST-unselected-key' } }))
+    const scope = await resolveOpenCodeProfileScope({ projectPath: project, selectedModel: 'local-lab/catalog', purpose: 'catalog', env })
+    const manager = new OpenCodeProfileManager()
+    const before = await manager.readCatalogSelectedAuthIdentity({ projectPath: project, profileScope: scope })
+    expect(before.source).toBe(scope.selectedAuthIdentity)
+    expect(before.managed).toBe('absent')
+    const profile = await manager.prepareProfile(project, { profileScope: scope })
+    const after = await manager.readCatalogSelectedAuthIdentity({ projectPath: project, profileScope: scope })
+    expect(after.source).toBe(scope.selectedAuthIdentity)
+    expect(after.managed).toBe(scope.selectedAuthIdentity)
+    await writeFile(profile.managedAuthPath, JSON.stringify({ 'local-lab': { type: 'api', key: 'TEST-foreign-managed' } }))
+    expect((await manager.readCatalogSelectedAuthIdentity({ projectPath: project, profileScope: scope })).managed)
+      .not.toBe(scope.selectedAuthIdentity)
+    await writeFile(profile.managedAuthPath, '{}')
+    const originalConfig = await readFile(config, 'utf8')
+    await writeFile(config, originalConfig.replace('19131', '19132'))
+    await expect(manager.readCatalogSelectedAuthIdentity({ projectPath: project, profileScope: scope })).rejects.toThrow()
+    await writeFile(config, originalConfig)
+    if (spelling === 'legacy') {
+      const staged = join(profile.homePath, '.config', 'opencode', 'agent-teams-credentials', name)
+      await writeFile(staged, 'TEST-changed-staged-key', { mode: 0o600 })
+      await expect(manager.readCatalogSelectedAuthIdentity({ projectPath: project, profileScope: scope })).rejects.toThrow()
+    }
+    await writeFile(file, 'TEST-rotated-catalog-key', { mode: 0o600 })
+    await expect(manager.readCatalogSelectedAuthIdentity({ projectPath: project, profileScope: scope })).rejects.toThrow()
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
