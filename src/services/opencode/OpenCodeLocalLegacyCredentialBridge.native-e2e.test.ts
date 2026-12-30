@@ -8,11 +8,22 @@ import { OpenCodeProfileManager, resolveOpenCodeProfileScope } from './OpenCodeP
 test.skipIf(!process.env.ISSUE1316_NATIVE_V1)('native V1 reads the selected legacy key through the isolated managed HOME', async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'TEST-1316-v1-managed-')))
   let authorized = 0, rejected = 0
-  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(request) {
+  const realLlama = process.env.ISSUE1316_TEST_LLAMA_URL
+  if (realLlama) {
+    const target = new URL(realLlama)
+    expect(target.protocol).toBe('http:')
+    expect(target.hostname).toBe('127.0.0.1')
+  }
+  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request) {
     if (request.headers.get('authorization') !== 'Bearer TEST-ONLY-key') {
       rejected++; return new Response('unauthorized', { status: 401 })
     }
     authorized++
+    if (realLlama) {
+      const url = new URL(request.url)
+      return fetch(new URL(url.pathname + url.search, realLlama), { method: request.method, headers: request.headers,
+        ...(request.method === 'GET' || request.method === 'HEAD' ? {} : { body: await request.arrayBuffer() }) })
+    }
     const chunk = (delta: object, finish: string | null) => `data: ${JSON.stringify({ id: 'TEST-completion', object: 'chat.completion.chunk',
       created: 0, model: 'model', choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`
     return new Response(chunk({ role: 'assistant', content: 'TEST-READY' }, null) + chunk({}, 'stop') + 'data: [DONE]\n\n',
@@ -36,16 +47,16 @@ test.skipIf(!process.env.ISSUE1316_NATIVE_V1)('native V1 reads the selected lega
       CLAUDE_MULTIMODEL_DATA_HOME: join(root, 'runtime-data'), CLAUDE_MULTIMODEL_CACHE_HOME: join(root, 'runtime-cache') }
     const scope = await resolveOpenCodeProfileScope({ projectPath: project, selectedModel: 'local-lab/model', purpose: 'launch_runtime', env })
     const profile = await new OpenCodeProfileManager().prepareProfile(project, { profileScope: scope })
-    const child = Bun.spawn([process.env.ISSUE1316_NATIVE_V1!, 'run', '--pure', '--format', 'json', '--model', 'local-lab/model', 'Say TEST-READY'], {
+    const child = Bun.spawn([process.env.ISSUE1316_NATIVE_V1!, 'run', '--pure', '--format', 'json', '--model', 'local-lab/model', realLlama ? 'Once upon a time' : 'Say TEST-READY'], {
       cwd: project, env: { ...profile.env, OPENCODE_DISABLE_MODELS_FETCH: 'true', OPENCODE_DISABLE_AUTOUPDATE: 'true',
         OPENCODE_DISABLE_SHARE: 'true', NO_COLOR: '1' }, stdout: 'pipe', stderr: 'pipe',
     })
-    const timer = setTimeout(() => child.kill(), 45000)
+    const timer = setTimeout(() => child.kill(), realLlama ? 150000 : 45000)
     try {
       const [code, output, errors] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()])
-      expect({ code, authorized: authorized > 0, rejected, replied: output.includes('TEST-READY'), errors: errors.length === 0 })
+      expect({ code, authorized: authorized > 0, rejected, replied: realLlama ? output.includes('"type":"text"') : output.includes('TEST-READY'), errors: errors.length === 0 })
         .toEqual({ code: 0, authorized: true, rejected: 0, replied: true, errors: true })
       expect(JSON.stringify(profile)).not.toContain('TEST-ONLY-key')
     } finally { clearTimeout(timer) }
   } finally { server.stop(true); await rm(root, { recursive: true, force: true }) }
-}, 60000)
+}, 180000)

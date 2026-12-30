@@ -125,3 +125,89 @@ jobs:
             Set-ItemProperty $key -Name AllowDevelopmentWithoutDevLicense -Value $original
             Remove-LocalUser -Name $name -ErrorAction SilentlyContinue
           }
+
+  windows-llama:
+    name: Authenticated llama.cpp (Windows CPU)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.3
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - name: Install the native V1 fixture
+        shell: pwsh
+        run: npm install --prefix "$env:RUNNER_TEMP/TEST-llama-opencode-v1" --no-audit --no-fund --ignore-scripts opencode-ai@1.19.6
+      - name: Run authenticated llama.cpp as a standard user
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = 'TEST1316L' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+          $root = "C:/TEST-1316-LLAMA-$name"
+          $key = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock'
+          $original = (Get-ItemProperty $key -Name AllowDevelopmentWithoutDevLicense).AllowDevelopmentWithoutDevLicense
+          try {
+            $password = ConvertTo-SecureString ([guid]::NewGuid().ToString('N') + 'aB3!') -AsPlainText -Force
+            New-LocalUser -Name $name -Password $password -PasswordNeverExpires | Out-Null
+            $account = "$env:COMPUTERNAME\$name"
+            New-Item -ItemType Directory -Path "$root/tmp", "$root/home", "$root/llama" -Force | Out-Null
+            & icacls $root /inheritance:r /grant "${account}:(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to prepare TEST user directory ACL' }
+            Set-ItemProperty $key -Name AllowDevelopmentWithoutDevLicense -Value 0
+            $zip = "$root/llama.zip"
+            $model = "$root/model.gguf"
+            curl.exe -fL --retry 2 -o $zip 'https://github.com/ggml-org/llama.cpp/releases/download/b13810/llama-b13810-bin-win-cpu-x64.zip'
+            if ($LASTEXITCODE -ne 0) { throw 'Could not download llama.cpp fixture' }
+            if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '569042E4175C4C478A426AED1D6493C658FE41AE4217B60791125D998FAA8E88') { throw 'llama.cpp fixture hash mismatch' }
+            Expand-Archive -Path $zip -DestinationPath "$root/llama"
+            curl.exe -fL --retry 2 -o $model 'https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q4_K_M.gguf'
+            if ($LASTEXITCODE -ne 0) { throw 'Could not download model fixture' }
+            if ((Get-FileHash $model -Algorithm SHA256).Hash -ne '2E8040CEAE7815ABE0DCB3540B9995EAA1FA0D2CA9E797D0A635AE4433C68C2D') { throw 'model fixture hash mismatch' }
+            $servers = @(Get-ChildItem "$root/llama" -Filter 'llama-server.exe' -Recurse -File)
+            if ($servers.Count -ne 1) { throw 'Expected exactly one llama-server fixture' }
+            $quote = { param($value) "'" + $value.Replace("'", "''") + "'" }
+            $bun = "$root/bun.exe"
+            $native = "$root/opencode.exe"
+            Copy-Item (Get-Command bun).Source $bun
+            Copy-Item "$env:RUNNER_TEMP/TEST-llama-opencode-v1/node_modules/opencode-windows-x64/bin/opencode.exe" $native
+            $script = @(
+              '$ErrorActionPreference = ''Stop'''
+              '$env:TMP = ' + (& $quote "$root/tmp")
+              '$env:TEMP = ' + (& $quote "$root/tmp")
+              '$env:HOME = ' + (& $quote "$root/home")
+              '$env:USERPROFILE = ' + (& $quote "$root/home")
+              '$env:PATH = ' + (& $quote "$root;$env:PATH")
+              '$env:ISSUE1316_NATIVE_V1 = ' + (& $quote $native)
+              '$principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())'
+              'if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw ''TEST process is elevated'' }'
+              "if ((Get-ItemProperty '$key' -Name AllowDevelopmentWithoutDevLicense).AllowDevelopmentWithoutDevLicense -ne 0) { throw 'Developer Mode is enabled' }"
+              '$listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0); $listener.Start(); $port = $listener.LocalEndpoint.Port; $listener.Stop()'
+              '$base = "http://127.0.0.1:$port"'
+              '$exe = ' + (& $quote $servers[0].FullName)
+              '$args = @(''--host'', ''127.0.0.1'', ''--port'', "$port", ''--model'', ' + (& $quote $model) + ', ''--alias'', ''model'', ''--api-key'', ''TEST-ONLY-key'', ''--ctx-size'', ''8192'', ''--parallel'', ''1'', ''--predict'', ''128'', ''--threads'', ''4'')'
+              '$server = Start-Process $exe -ArgumentList $args -WorkingDirectory (Split-Path $exe) -PassThru -RedirectStandardOutput ' + (& $quote "$root/llama-out.log") + ' -RedirectStandardError ' + (& $quote "$root/llama-err.log")
+              'try {'
+              '  $ready = $false; for ($i = 0; $i -lt 120; $i++) { if ($server.HasExited) { throw ''llama.cpp exited before readiness'' }; try { $r = Invoke-WebRequest "$base/v1/models" -Headers @{ Authorization = ''Bearer TEST-ONLY-key'' } -SkipHttpErrorCheck -TimeoutSec 2; if ($r.StatusCode -eq 200) { $ready = $true; break } } catch {}; Start-Sleep -Seconds 1 }'
+              '  if (!$ready) { throw ''llama.cpp did not become ready'' }'
+              '  $unauth = Invoke-WebRequest "$base/v1/models" -SkipHttpErrorCheck -TimeoutSec 10'
+              '  if ($unauth.StatusCode -ne 401) { throw ''llama.cpp accepted an unauthenticated model request'' }'
+              '  Write-Host ''TEST llama.cpp: elevated=False developerMode=0 unauthenticated=401 authenticated=200'''
+              '  $env:ISSUE1316_TEST_LLAMA_URL = $base'
+              '  Set-Location ' + (& $quote $env:GITHUB_WORKSPACE)
+              '  & ' + (& $quote $bun) + ' test --timeout 180000 src/services/opencode/OpenCodeLocalLegacyCredentialBridge.native-e2e.test.ts'
+              '  if ($LASTEXITCODE -ne 0) { throw "Native V1 llama.cpp test failed: $LASTEXITCODE" }'
+              '} finally { if (!$server.HasExited) { Stop-Process -Id $server.Id -Force }; $server.WaitForExit() }'
+            )
+            $scriptPath = "$root/llama-test.ps1"
+            Set-Content -Path $scriptPath -Value $script
+            $credential = [pscredential]::new($account, $password)
+            $process = Start-Process (Get-Command pwsh).Source -Credential $credential -Wait -PassThru -ArgumentList @('-NoProfile', '-File', $scriptPath) -RedirectStandardOutput "$root/out.log" -RedirectStandardError "$root/err.log"
+            Get-Content "$root/out.log", "$root/err.log"
+            if ($process.ExitCode -ne 0) { throw "Unprivileged llama.cpp test failed: $($process.ExitCode)" }
+          } finally {
+            Set-ItemProperty $key -Name AllowDevelopmentWithoutDevLicense -Value $original
+            Remove-LocalUser -Name $name -ErrorAction SilentlyContinue
+          }
