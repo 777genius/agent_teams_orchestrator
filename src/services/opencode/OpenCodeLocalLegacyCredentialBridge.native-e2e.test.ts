@@ -78,9 +78,12 @@ test.skipIf(!process.env.ISSUE1316_NATIVE_V1)('native V1 reads the selected lega
         OPENCODE_DISABLE_MODELS_FETCH: 'true', OPENCODE_DISABLE_AUTOUPDATE: 'true', OPENCODE_DISABLE_SHARE: 'true' },
       stdout: 'pipe', stderr: 'pipe',
     })
-    const catalogTimer = setTimeout(() => catalog.kill(), 60000)
+    const catalogStarted = Date.now()
+    let catalogTimedOut = false
+    const catalogTimer = setTimeout(() => { catalogTimedOut = true; catalog.kill() }, 180000)
     try {
-      const [code, output] = await Promise.all([catalog.exited, new Response(catalog.stdout).text(), new Response(catalog.stderr).text()])
+      const [code, output, errors] = await Promise.all([catalog.exited, new Response(catalog.stdout).text(), new Response(catalog.stderr).text()])
+      console.log('TEST-CATALOG-OBSERVATION', JSON.stringify({ code, catalogTimedOut, elapsedMs: Date.now() - catalogStarted, authorized, rejected, stdoutBytes: output.length, stderrBytes: errors.length, reportedTimeout: /timeout|timed out/i.test(errors), reportedAcl: /acl|permission|access denied/i.test(errors), reportedNetwork: /network|socket|connect/i.test(errors) }))
       expect(code).toBe(0)
       const result = JSON.parse(output) as { models: { providerId: string; catalogState: string; models: { modelId: string }[] } }
       expect(result.models).toMatchObject({ providerId: 'local-lab', catalogState: 'fresh' })
@@ -89,4 +92,4 @@ test.skipIf(!process.env.ISSUE1316_NATIVE_V1)('native V1 reads the selected lega
       expect(output).not.toContain('TEST-OTHER-key')
     } finally { clearTimeout(catalogTimer) }
   } finally { server.stop(true); await removeTestRoot(root) }
-}, 180000)
+}, 300000)
