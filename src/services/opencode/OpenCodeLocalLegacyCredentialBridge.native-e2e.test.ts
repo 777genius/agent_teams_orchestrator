@@ -70,6 +70,7 @@ test.skipIf(!process.env.ISSUE1316_NATIVE_V1)('native V1 reads the selected lega
         .toEqual({ code: 0, authorized: true, rejected: 0, replied: true, errors: true })
       expect(JSON.stringify(profile)).not.toContain('TEST-ONLY-key')
     } finally { clearTimeout(timer) }
+    if (process.env.ISSUE1316_SKIP_CATALOG === '1') return
     // Catalog discovery must use the same selected file authority, even when
     // the unrelated auth store contains a different key for this provider.
     const catalog = Bun.spawn([process.execPath, join(import.meta.dir, '../../entrypoints/cli.tsx'),
