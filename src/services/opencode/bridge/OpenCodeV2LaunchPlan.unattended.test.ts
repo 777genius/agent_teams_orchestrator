@@ -814,6 +814,11 @@ for (const refusalKind of ['not_submitted', 'not_reserved'] as const) test(`a ${
   expect(JSON.parse(await readFile(f.file, 'utf8'))).toMatchObject({ submitted: true, retired: true, failure: 'native_input_not_submitted' })
   expect(await probes.resolveOpenCodeV2ExecutionProbe(f.request, f.selection, true)).toEqual({ state: 'failed', proof: null, reason })
   expect(operations).toEqual(['send', 'stop', 'stop'])
+  const counter = countLaunches()
+  await expect(probes.resolveOpenCodeV2ExecutionProbe(f.request, f.selection, true,
+    { freshExecutionProofRequestId: 'TEST-explicit-retry' })).rejects.toThrow('TEST-new-original-boundary')
+  expect(counter.launches).toBe(1)
+  expect(operations).toEqual(['send', 'stop', 'stop'])
 }, 30000)
 
 test('a foreign unsubmitted receipt cannot settle the original probe', async () => {

@@ -319,14 +319,15 @@ describe('durable V2 admission ownership', () => {
   // Red if fetch precedes submitting persistence or recovery replays an ID.
   test('a final local authority refusal proves no native input was submitted', async () => {
     const fixture = await setup(), input = intent(1)
-    let requests = 0
+    let requests = 0, stateAtGuard: string | undefined
     const consumer = client({ promptQueue: async () => { requests++; throw new Error('unexpected native request') } })
     try {
       const service = new OpenCodeV2AdmissionService(consumer, fixture.store, authority)
       const result = await service.admitQueue(input, true, undefined, async () => {
-        expect((await fixture.store.snapshot()).admissions[0]?.state).toBe('submitting')
+        stateAtGuard = (await fixture.store.snapshot()).admissions[0]?.state
         throw new Error('TEST-sensitive details')
       })
+      expect(stateAtGuard).toBe('submitting')
       expect(result.state).toBe('not_submitted')
       expect(result.disposition).toBe('rejected')
       expect(JSON.stringify(result)).not.toContain('TEST-sensitive details')

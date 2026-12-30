@@ -240,3 +240,32 @@ test.each(['absolute', 'legacy'] as const)('V1 accepts the selected %s file key 
     expect(JSON.stringify(diagnostics)).not.toContain('TEST-ROTATED-key')
   } finally { await rm(root, { recursive: true, force: true }) }
 })
+
+test.each([['local-lab', false], ['Local-Lab', false], ['local-lab', true]] as const)('retained global file-key authority tracks %s source with inline=%s', async (providerKey, inline) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'TEST-issue1316-global-refresh-')))
+  try {
+    const home = join(root, 'home'), project = join(root, 'project')
+    const directory = join(home, '.config', 'opencode', 'agent-teams-credentials')
+    await mkdir(directory, { recursive: true, mode: 0o700 }); await mkdir(project)
+    const configPath = join(home, '.config', 'opencode', 'opencode.json')
+    const hash = createHash('sha256').update(configPath).digest('hex').slice(0, 16)
+    const keyFile = join(directory, `local-lab-${hash}-${randomUUID()}.key`)
+    await writeFile(keyFile, 'TEST-global-key', { mode: 0o600 })
+    const writeConfig = (baseURL: string) => writeFile(configPath, JSON.stringify({ provider: { [providerKey]: {
+      npm: '@ai-sdk/openai-compatible', options: { baseURL, apiKey: `{file:${keyFile}}` }, models: { model: {} },
+    } } }))
+    await writeConfig('http://127.0.0.1:19131/v1')
+    const env = { HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, '.config'),
+      XDG_DATA_HOME: join(root, 'data'), XDG_CACHE_HOME: join(root, 'cache'),
+      ...(inline ? { OPENCODE_CONFIG_CONTENT: JSON.stringify({ provider: { [providerKey]: { options: { timeout: 12345 } } } }) } : {}),
+      CLAUDE_MULTIMODEL_AGENT_TEAMS_MCP_ENTRY: join(root, 'TEST-mcp-entry.js'),
+      CLAUDE_MULTIMODEL_DATA_HOME: join(root, 'runtime-data'), CLAUDE_MULTIMODEL_CACHE_HOME: join(root, 'runtime-cache') }
+    const scope = await resolveOpenCodeProfileScope({ projectPath: project, selectedModel: 'local-lab/model', purpose: 'launch_runtime', env })
+    const profile = await new OpenCodeProfileManager().prepareProfile(project, { profileScope: scope })
+    const refresh = () => resolveOpenCodeProfileScope({ projectPath: project, selectedModel: 'local-lab/model',
+      purpose: 'launch_runtime', env: profile.env, cacheSnapshot: false })
+    expect((await refresh()).scopeToken).toBe(scope.scopeToken)
+    await writeConfig('http://127.0.0.1:19132/v1')
+    expect((await refresh()).scopeToken).not.toBe(scope.scopeToken)
+  } finally { await rm(root, { recursive: true, force: true }) }
+})

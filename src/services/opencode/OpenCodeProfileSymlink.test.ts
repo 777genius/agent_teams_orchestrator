@@ -98,6 +98,7 @@ test('merges missing files and preserves file, directory and symlink conflicts',
   if (process.platform === 'win32') {
     expect(await fs.realpath(path.join(target, 'link-conflict'))).toBe(await fs.realpath(path.join(target, 'linked-destination')))
     expect(await fs.realpath(path.join(target, 'new-link'))).toBe(await fs.realpath(path.join(target, 'nested')))
+    expect(sameWindowsJunctionDestination(path.join(target, 'new-link'), await fs.readlink(path.join(target, 'new-link')), path.join(target, 'nested'))).toBe(true)
   } else {
     expect(await fs.readlink(path.join(target, 'link-conflict'))).toBe('dir-conflict')
     expect(await fs.readlink(path.join(target, 'new-link'))).toBe('nested')
@@ -111,6 +112,7 @@ test.skipIf(process.platform !== 'win32')('migrates an internal Windows junction
   await fs.symlink(nested, path.join(source, 'package-link'), 'junction')
   await ensureDirectorySymlink(source, target)
   expect(await fs.realpath(path.join(target, 'package-link'))).toBe(await fs.realpath(path.join(target, 'nested')))
+  expect(sameWindowsJunctionDestination(path.join(target, 'package-link'), await fs.readlink(path.join(target, 'package-link')), path.join(target, 'nested'))).toBe(true)
   expect(await fs.readFile(path.join(target, 'package-link', 'package.json'), 'utf8')).toBe('TEST-package')
 })
 

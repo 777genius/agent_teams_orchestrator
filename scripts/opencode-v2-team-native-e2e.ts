@@ -300,14 +300,22 @@ if (process.argv[2] !== 'child') {
   } else if (stage === 'rotation') {
     const launch = await read(path.join(root, 'TEST-launch-result.json'))
     const member = fixture.members[0], sessionId = launch.launch.data.members[member.name].sessionId
-    const rejected = await execute(envelope('opencode.sendMessage', { memberName: member.name,
-      runtimeSessionId: sessionId, messageId: member.messageId, deliveryAttemptId: crypto.randomUUID(),
-      preconditions: preconditions(launch.readiness.data.launchHandshake), text: 'TEST rotated key must be refused' }))
+    const attempt = crypto.randomUUID()
+    const original = envelope('opencode.sendMessage', { memberName: member.name,
+      runtimeSessionId: sessionId, messageId: member.messageId, deliveryAttemptId: attempt,
+      preconditions: preconditions(launch.readiness.data.launchHandshake), text: 'TEST rotated key must be refused' })
+    const rejected = await execute(original)
     await save(resultFile, { rejected })
     assert.equal(rejected.ok, true, 'The original delivery owner must report its decision')
     assert.equal(rejected.data.accepted, false, 'A rotated key must not admit a native message')
     assert.equal(rejected.data.promptNotSubmitted, true)
     assert(rejected.data.diagnostics.some((item: any) => item.code === 'native_input_not_submitted'))
+    const observed = await execute(envelope('opencode.observeMessageDelivery', { memberName: member.name,
+      runtimeSessionId: sessionId, messageId: member.messageId, deliveryAttemptId: attempt,
+      originalRequestId: original.requestId, runtimePromptMessageId: rejected.data.runtimePromptMessageId,
+      preconditions: preconditions(launch.readiness.data.launchHandshake) }))
+    assert.equal(observed.ok, true, 'The original refusal must remain observable')
+    assert(observed.data.diagnostics.some((item: any) => item.code === 'native_input_not_submitted'))
     console.log(JSON.stringify({ event: 'TEST-native-team-rotation-refused' }))
   } else if (stage === 'interact') {
     const launch = await read(path.join(root, 'TEST-launch-result.json'))

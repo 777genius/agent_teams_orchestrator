@@ -521,6 +521,7 @@ export class OpenCodeV2RunOwner {
       executionAssert(original, 'run_original_input_unknown'); intent = original
       executionAssert(!request.intent || executionHash(request.intent) === executionHash(original), 'run_intent_conflict')
       const admission = await admissions.settleOriginalInput(intent)
+      if (admission.state === 'not_submitted') return { kind: 'observe', admission, turn: null }
       const cut = await this.cut(client, id)
       // Refresh the owned transport schema proof and native connection before publishing effects.
       member.controllerTools = await readOwnedControllerTools(client, member.plan.profile, member.plan.controllerMcpName, deadline, signal)

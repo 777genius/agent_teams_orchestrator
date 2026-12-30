@@ -242,6 +242,10 @@ export async function resolveOpenCodeV2ExecutionProbe(envelope: BridgeEnvelope, 
     // request can replace it; Connect's original intent and the same fresh ID stay pinned.
     if (run && !options.requireExisting && record?.failure === 'native_owner_not_started' &&
       record.retired && !record.submitted && (freshRequestId === undefined || record.freshExecutionProofRequestId !== freshRequestId)) record = null
+    // A matching owner refusal proves the recorded send never reached native
+    // input. A different explicit request may retry only after physical cleanup.
+    if (run && !options.requireExisting && record?.failure === 'native_input_not_submitted' &&
+      record.retired && freshRequestId !== undefined && record.freshExecutionProofRequestId !== freshRequestId) record = null
     if (record?.failure && (record.retired || !run)) return { state: 'failed' as const, proof: null,
       reason: record.retired ? probeFailureReason(record, selection.model.providerID) : `${record.failure}; probe_physical_cleanup_unknown` }
     if (!run && record?.proof && record.retired && Date.parse(record.proof.expiresAt) <= Date.now())

@@ -947,6 +947,10 @@ describe('owner submission generation and prepared callback failures', () => {
       clock?.mockRestore(); controlWrite.mockRestore()
       expect((await (await f.store()).snapshot()).slot).toBeNull()
       expect(f.counters.prompted).toBe(0)
+      expect(await f.owner.execute({ operation: 'observe', ...f.selected,
+        nativeInputID: intent.identity.nativeInputID }, Date.now() + 5000))
+        .toMatchObject({ kind: 'observe', admission: { state: 'not_submitted' }, turn: null })
+      expect(f.counters.prompted).toBe(0)
       expect(await f.owner.execute({ operation: 'send', ...f.selected, intent: successor(2) }, Date.now() + 5000))
         .toMatchObject({ kind: 'send', admission: { state: 'accepted' } })
       expect(f.counters.prompted).toBe(1)

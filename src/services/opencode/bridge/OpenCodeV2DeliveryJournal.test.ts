@@ -83,6 +83,9 @@ describe('V2 composition with the existing durable app outcome authority', () =>
       expect((await f.journal.query({ requestId: identity.requestId })).record).toMatchObject({
         status: 'prompt_submitting', safeToRetry: false })
       expect((await f.journal.reserve(base, sessionId, identity, executionHash(intent))).action).toBe('observe')
+      expect(await f.journal.commitObservation({ kind: 'observe', admission: rejected, turn: null }, {}, observe(null)))
+        .toMatchObject({ accepted: false, promptNotSubmitted: true,
+          diagnostics: [{ code: 'native_input_not_submitted', severity: 'warning' }] })
       await expect(f.journal.commit(base, sessionId, identity,
         { kind: 'send', admission: { ...rejected, disposition: 'unknown' }, turn: null }, observe(null)))
         .rejects.toThrow('original_input_conflict')

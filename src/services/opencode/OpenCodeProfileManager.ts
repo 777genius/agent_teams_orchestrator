@@ -2702,6 +2702,7 @@ async function resolveOpenCodeProfileScopeInternal(
   const selectedSource = findCanonicalProviderConfig(asRecord(mergedRuntimeConfig.provider), providerId)
   const selectedOptions = asRecord(asRecord(selectedProviderConfig).options)
   const localReference = selectedOptions.apiKey
+  let localCredentialConfigSourcesIdentity: string | undefined
   let localCredentialFile: { reference: string; home: string; configPath: string; metadata: string; identity: `known:${string}`; kdf: { version: 1; salt: string };
     readKey(): Promise<string>; assertCurrent(): Promise<void> } | undefined
   const referencePath = typeof localReference === 'string' && localReference.startsWith('{file:') && localReference.endsWith('}')
@@ -2719,16 +2720,31 @@ async function resolveOpenCodeProfileScopeInternal(
     const managed = localReference.startsWith('{file:~/.config/opencode/agent-teams-credentials/')
       || path.isAbsolute(referencePath) && path.dirname(referencePath) === localDirectory
     if (managed) {
+      let sourceProviderKey = selectedSource.key
       if (retainedConfig) {
         const currentGlobalSources: LocalCredentialConfigSource[] = []
-        await readSafeOpenCodeRuntimeConfigImport({ ...env, OPENCODE_CONFIG_CONTENT: undefined },
+        const currentGlobal = await readSafeOpenCodeRuntimeConfigImport({ ...env, OPENCODE_CONFIG_CONTENT: undefined },
           input.abortSignal, currentGlobalSources)
+        const currentMerged = deepMergeOpenCodeConfig(currentGlobal, project)
+        const currentSource = findCanonicalProviderConfig(asRecord(currentMerged.provider), providerId)
+        if (!currentSource) throw new Error('OpenCode selected local credential source changed')
+        sourceProviderKey = currentSource.key
         sourceConfigs.unshift(...currentGlobalSources)
       }
       const configPath = selectedLocalCredentialOrigin({ sources: sourceConfigs,
-        providerKey: selectedSource.key, reference: localReference })
+        providerKey: sourceProviderKey, reference: localReference })
       if (!configPath) throw new Error('OpenCode selected local credential source is unavailable')
+      // Retained profiles preserve the original effective inline configuration.
+      // Bind file-backed provider sources separately so a changed file cannot be
+      // hidden by that retained snapshot, including when inline values override it.
       const captured = await captureOpenCodeLocalCredentialFile({ home, configPath, providerId, reference: localReference })
+      // These sources can include overridden low-entropy credentials. Bind them
+      // with the same private, salted KDF as the selected file, not a fast digest.
+      const configIdentityInput = Buffer.from(JSON.stringify(['agent-teams.opencode.local-config-sources/v1', providerId,
+        sourceConfigs.filter(source => source.path !== null).map(source => ({ path: source.path,
+          provider: asRecord(source.config.provider)[sourceProviderKey] ?? null }))]))
+      try { localCredentialConfigSourcesIdentity = await deriveOpenCodePrivateAuthFingerprint(configIdentityInput, { version: 1, salt: captured.salt }) }
+      finally { configIdentityInput.fill(0) }
       const fingerprintInput = Buffer.from(JSON.stringify(['agent-teams.opencode.local-key/v1', providerId, await captured.readKey()]))
       let identity: `known:${string}`
       try { identity = `known:${await deriveOpenCodePrivateAuthFingerprint(fingerprintInput, { version: 1, salt: captured.salt })}` }
@@ -2822,6 +2838,7 @@ async function resolveOpenCodeProfileScopeInternal(
     sourceFingerprint: authoritySources.fingerprint,
     authlessAuthorityFingerprint,
     ...(localCredentialFile ? { localCredentialFileMetadata: localCredentialFile.metadata } : {}),
+    ...(localCredentialFile ? { localCredentialConfigSourcesIdentity } : {}),
     ...(cursorAssetsIdentity ? { cursorAssetsIdentity } : {}),
   })
   const retainedAppMcpLaunchConfig = safeParseJSONC(
