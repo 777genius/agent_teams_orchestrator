@@ -44,9 +44,9 @@ export async function prepareOpenCodeLocalLegacyCredentialBridge(home: string, p
         created = { dev: stat.dev, ino: stat.ino }
         // On Windows creation inherits ACLs; inspect them before any secret is
         // written. A rejected new leaf remains empty and is cleaned below.
-        await assertOpenCodeLocalCredentialFileAcl(file)
+        if (process.platform !== 'win32') await assertOpenCodeLocalCredentialFileAcl(file)
+        const currentAncestry = await assertOpenCodeLocalCredentialAncestry(directory, process.platform === 'win32' ? file : undefined)
         const current = await lstat(file)
-        const currentAncestry = await assertOpenCodeLocalCredentialAncestry(directory)
         if (current.isSymbolicLink() || current.dev !== stat.dev || current.ino !== stat.ino
           || currentAncestry.length !== initialAncestry.length
           || currentAncestry.some((value, index) => value !== initialAncestry[index])) throw unavailable()
