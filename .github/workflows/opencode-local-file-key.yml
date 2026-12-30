@@ -49,3 +49,45 @@ jobs:
           Write-Host "Native V1 fixture: elevated=$elevated developerMode=$developer"
           $env:ISSUE1316_NATIVE_V1 = "$env:RUNNER_TEMP/TEST-opencode-v1/node_modules/opencode-windows-x64/bin/opencode.exe"
           bun test --timeout 90000 src/services/opencode/OpenCodeLocalLegacyCredentialBridge.native-e2e.test.ts
+      - name: Test native V1 without elevation or Developer Mode
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = 'TEST1316' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+          $root = "C:/TEST-1316-$name"
+          $key = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock'
+          $original = (Get-ItemProperty $key -Name AllowDevelopmentWithoutDevLicense).AllowDevelopmentWithoutDevLicense
+          try {
+            $password = ConvertTo-SecureString ([guid]::NewGuid().ToString('N') + 'aB3!') -AsPlainText -Force
+            New-LocalUser -Name $name -Password $password -PasswordNeverExpires | Out-Null
+            $account = "$env:COMPUTERNAME\$name"
+            New-Item -ItemType Directory -Path "$root/tmp" -Force | Out-Null
+            & icacls $root /inheritance:r /grant "${account}:(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to prepare TEST user directory ACL' }
+            Set-ItemProperty $key -Name AllowDevelopmentWithoutDevLicense -Value 0
+            $quote = { param($value) "'" + $value.Replace("'", "''") + "'" }
+            $bun = (Get-Command bun).Source
+            $native = "$env:RUNNER_TEMP/TEST-opencode-v1/node_modules/opencode-windows-x64/bin/opencode.exe"
+            $script = @(
+              '$ErrorActionPreference = ''Stop'''
+              '$env:TMP = ' + (& $quote "$root/tmp")
+              '$env:TEMP = ' + (& $quote "$root/tmp")
+              '$env:ISSUE1316_NATIVE_V1 = ' + (& $quote $native)
+              '$principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())'
+              'if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw ''TEST process is elevated'' }'
+              "if ((Get-ItemProperty '$key' -Name AllowDevelopmentWithoutDevLicense).AllowDevelopmentWithoutDevLicense -ne 0) { throw 'Developer Mode is enabled' }"
+              'Set-Location ' + (& $quote $env:GITHUB_WORKSPACE)
+              '& ' + (& $quote $bun) + ' test --timeout 90000 src/services/opencode/OpenCodeLocalLegacyCredentialBridge.native-e2e.test.ts'
+              'exit $LASTEXITCODE'
+            )
+            $scriptPath = "$root/native-test.ps1"
+            Set-Content -Path $scriptPath -Value $script
+            $credential = [pscredential]::new($account, $password)
+            $process = Start-Process (Get-Command pwsh).Source -Credential $credential -Wait -PassThru -ArgumentList @('-NoProfile', '-File', $scriptPath) -RedirectStandardOutput "$root/out.log" -RedirectStandardError "$root/err.log"
+            Get-Content "$root/out.log", "$root/err.log"
+            if ($process.ExitCode -ne 0) { throw "Unprivileged native V1 test failed: $($process.ExitCode)" }
+          } finally {
+            Set-ItemProperty $key -Name AllowDevelopmentWithoutDevLicense -Value $original
+            Remove-LocalUser -Name $name -ErrorAction SilentlyContinue
+          }
