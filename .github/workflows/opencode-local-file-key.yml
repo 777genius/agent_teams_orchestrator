@@ -7,6 +7,7 @@ on:
       - 'src/services/opencode/OpenCodeProfile*'
       - 'src/services/opencode/host/OpenCodeV2Private*'
       - 'scripts/opencode-v2-team-native-e2e.ts'
+      - 'scripts/lib/windows-pid-absence*'
       - '.github/workflows/opencode-local-file-key.yml'
   workflow_dispatch:
 
@@ -44,6 +45,7 @@ jobs:
           src/services/opencode/OpenCodeLocalLegacyCredentialBridge.test.ts
           src/services/opencode/OpenCodeProfileSymlink.test.ts
           src/services/opencode/host/OpenCodeV2PrivateProviderFetch.test.ts
+          scripts/lib/windows-pid-absence.test.ts
       - name: Install the qualified native V1 fixture
         if: runner.os == 'Windows'
         shell: pwsh

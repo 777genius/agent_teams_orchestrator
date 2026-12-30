@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import path from 'node:path'
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { pathToFileURL } from 'node:url'
+import { observeWindowsPid } from './lib/windows-pid-absence.js'
 
 /** Opt-in protocol1 team E2E, using genuine native processes, sessions and proof.
  * TEST_OPENCODE_V2_NATIVE_BINARY=/absolute/path/to/opencode bun scripts/opencode-v2-team-native-e2e.ts
@@ -30,17 +31,7 @@ const read = (file: string) => readFile(file, 'utf8').then(JSON.parse)
 // or PID alone as the oracle. An unreadable live process is unknown, never gone.
 async function readKernelProcess(pid: number) {
   assert(Number.isSafeInteger(pid) && pid > 0)
-  if (process.platform === 'win32') {
-    // The independent Windows oracle accepts only an absent PID. A reused PID
-    // is conservatively treated as still live, never as proof of retirement.
-    // This avoids launching a slow PowerShell subprocess for each observation.
-    try { process.kill(pid, 0) }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ESRCH') return null
-      throw error
-    }
-    return { pid, startTicks: '0', bootId: 'windows-pid-absence', state: 'R' }
-  }
+  if (process.platform === 'win32') return observeWindowsPid(pid)
 
   let stat: string
   try { stat = await readFile(`/proc/${pid}/stat`, 'utf8') }
