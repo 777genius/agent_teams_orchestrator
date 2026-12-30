@@ -71,6 +71,21 @@ export async function prepareOpenCodeLocalLegacyCredentialBridge(home: string, p
   }
 }
 
+/** A missing legacy copy can be repaired by profile preparation; existing copies remain fail-closed. */
+export async function readOpenCodeLocalLegacyCredentialBridgeState(home: string, providerId: string,
+  source: Source): Promise<'absent' | 'current'> {
+  const name = filename(source)
+  if (!name) return 'current'
+  try {
+    await lstat(join(home, '.config', 'opencode', 'agent-teams-credentials', name))
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return 'absent'
+    throw unavailable()
+  }
+  await assertOpenCodeLocalLegacyCredentialBridge(home, providerId, source)
+  return 'current'
+}
+
 export async function assertOpenCodeLocalLegacyCredentialBridge(home: string, providerId: string,
   source: Source): Promise<void> {
   if (!filename(source)) return

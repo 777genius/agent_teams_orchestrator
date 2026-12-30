@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, utimes, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, unlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { OpenCodeProfileManager, buildManagedConfigFingerprint, captureOpenCodeSelectedLocalAuthority, materializeOpenCodeSelectedScopeAuth, materializeOpenCodeV2CatalogScope, resolveOpenCodeProfileScope, resolveOpenCodeV2CatalogProfileScope } from './OpenCodeProfileManager.js'
@@ -297,6 +297,15 @@ test.each(['absolute', 'legacy'] as const)('V1 catalog tracks the selected %s fi
     const after = await manager.readCatalogSelectedAuthIdentity({ projectPath: project, profileScope: scope })
     expect(after.source).toBe(scope.selectedAuthIdentity)
     expect(after.managed).toBe(scope.selectedAuthIdentity)
+    if (spelling === 'legacy') {
+      // Simulate interrupted staging while the managed home remains present.
+      const staged = join(profile.homePath, '.config', 'opencode', 'agent-teams-credentials', name)
+      await unlink(staged)
+      expect((await manager.readCatalogSelectedAuthIdentity({ projectPath: project, profileScope: scope })).managed).toBe('absent')
+      await manager.prepareProfile(project, { profileScope: scope })
+      expect((await manager.readCatalogSelectedAuthIdentity({ projectPath: project, profileScope: scope })).managed)
+        .toBe(scope.selectedAuthIdentity)
+    }
     await writeFile(profile.managedAuthPath, JSON.stringify({ 'local-lab': { type: 'api', key: 'TEST-foreign-managed' } }))
     expect((await manager.readCatalogSelectedAuthIdentity({ projectPath: project, profileScope: scope })).managed)
       .not.toBe(scope.selectedAuthIdentity)

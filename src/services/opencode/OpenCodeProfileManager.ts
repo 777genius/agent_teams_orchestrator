@@ -3,7 +3,7 @@ import { migratedWindowsJunctionTarget, sameWindowsJunctionDestination } from '.
 import { captureOpenCodeLocalCredentialFile } from './OpenCodeLocalCredentialFile.js'
 import { deriveOpenCodePrivateAuthFingerprint } from './OpenCodePrivateAuthFingerprint.js'
 import { captureOpenCodeLocalAuthorityDescriptor } from './OpenCodeLocalAuthorityDescriptor.js'
-import { assertOpenCodeLocalLegacyCredentialBridge, prepareOpenCodeLocalLegacyCredentialBridge } from './OpenCodeLocalLegacyCredentialBridge.js'
+import { assertOpenCodeLocalLegacyCredentialBridge, prepareOpenCodeLocalLegacyCredentialBridge, readOpenCodeLocalLegacyCredentialBridgeState } from './OpenCodeLocalLegacyCredentialBridge.js'
 import { selectedLocalCredentialOrigin, type LocalCredentialConfigSource } from './OpenCodeLocalCredentialOrigin.js'
 import { mapLegacyOpenCodeV2Package, mapSelectedOpenCodeV2Model, type ExecutionProviderModels } from './profile/OpenCodeV2ExecutionConfig.js'
 import { readProcessStartTimeMs } from '../../utils/processKill.js'
@@ -3622,8 +3622,9 @@ export class OpenCodeProfileManager {
       })
       if (!homeStat) return { source: policy.scope.selectedAuthIdentity, managed: 'absent', preferences }
       if (!homeStat.isDirectory() || homeStat.isSymbolicLink()) throw new Error('OpenCode selected catalog profile unavailable')
-      await assertOpenCodeLocalLegacyCredentialBridge(managedHome, policy.scope.providerId, snapshot.localCredentialFile)
-      return { source: policy.scope.selectedAuthIdentity, managed: policy.scope.selectedAuthIdentity, preferences }
+      const bridge = await readOpenCodeLocalLegacyCredentialBridgeState(managedHome, policy.scope.providerId, snapshot.localCredentialFile)
+      return { source: policy.scope.selectedAuthIdentity,
+        managed: bridge === 'absent' ? 'absent' : policy.scope.selectedAuthIdentity, preferences }
     }
     return { source: source.identity, managed, preferences }
   }

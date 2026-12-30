@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 import { createHash, randomUUID } from 'node:crypto'
-import { chmod, mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { OpenCodeProfileManager, resolveOpenCodeProfileScope } from './OpenCodeProfileManager.js'
@@ -70,6 +70,14 @@ test.skipIf(!process.env.ISSUE1316_NATIVE_V1)('native V1 reads the selected lega
         .toEqual({ code: 0, authorized: true, rejected: 0, replied: true, errors: true })
       expect(JSON.stringify(profile)).not.toContain('TEST-ONLY-key')
     } finally { clearTimeout(timer) }
+    // An interrupted catalog preparation can leave its home but no staged key.
+    // Exercise the real catalog command's preidentity gate and recovery.
+    const catalogScope = await resolveOpenCodeProfileScope({ projectPath: project, selectedModel: 'local-lab/catalog', purpose: 'catalog', env })
+    const catalogManager = new OpenCodeProfileManager()
+    const catalogProfile = await catalogManager.prepareProfile(project, { profileScope: catalogScope })
+    const staged = join(catalogProfile.homePath, '.config', 'opencode', 'agent-teams-credentials', filename)
+    await unlink(staged)
+    expect((await catalogManager.readCatalogSelectedAuthIdentity({ projectPath: project, profileScope: catalogScope })).managed).toBe('absent')
     // Catalog discovery must use the same selected file authority, even when
     // the unrelated auth store contains a different key for this provider.
     const catalog = Bun.spawn([process.execPath, join(import.meta.dir, '../../entrypoints/cli.tsx'),
@@ -87,6 +95,7 @@ test.skipIf(!process.env.ISSUE1316_NATIVE_V1)('native V1 reads the selected lega
       const result = JSON.parse(output) as { models: { providerId: string; catalogState: string; models: { modelId: string }[] } }
       expect(result.models).toMatchObject({ providerId: 'local-lab', catalogState: 'fresh' })
       expect(result.models.models.some(model => model.modelId === 'local-lab/model')).toBe(true)
+      expect(await readFile(staged, 'utf8')).toBe('TEST-ONLY-key')
       expect(output).not.toContain('TEST-ONLY-key')
       expect(output).not.toContain('TEST-OTHER-key')
     } finally { clearTimeout(catalogTimer) }
