@@ -378,7 +378,10 @@ if (process.argv[2] !== 'child') {
     result = { stopped, physical, kernelRetirements }
     for (const member of physical.members) {
       assert.deepEqual(member.errors, []); assert(member.cleanup)
-      assert.equal(member.cleanup.scopeClosed, true); assert.equal(member.cleanup.processRetired, true); assert.equal(member.cleanup.descendantsRetired, true)
+      assert.equal(member.cleanup.scopeClosed, true); assert.equal(member.cleanup.processRetired, true)
+      // Windows plain execution reports best-effort descendants, not a verified empty process group.
+      // Keep that limitation visible while independently requiring each member PID to be absent.
+      assert.equal(member.cleanup.descendantsRetired, process.platform !== 'win32')
       assert.equal(member.cleanup.pid, launch.launch.data.members[member.memberId].runtimePid)
       const original = launch.kernelMembers[member.memberId]
       assert(original); assert.equal(original.pid, member.cleanup.pid)
