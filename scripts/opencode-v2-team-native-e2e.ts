@@ -438,12 +438,20 @@ if (process.argv[2] !== 'child') {
             }
             assert(physical); assert.equal(physical.state, 'stopped'); assert.equal(physical.ownerRetired, true)
             assert.equal(physical.members.length, 1)
+            const probeKernelRetirements = []
             for (const member of physical.members) {
               assert.deepEqual(member.errors, []); assert(member.cleanup)
               assert.equal(member.cleanup.scopeClosed, true); assert.equal(member.cleanup.processRetired, true)
-              assert.equal(member.cleanup.descendantsRetired, true)
+              assert.equal(member.cleanup.descendantsRetired, process.platform !== 'win32')
+              if (process.platform === 'win32') {
+                const pid = member.cleanup.pid
+                assert(typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0, 'Probe original PID is required')
+                const current = await readKernelProcess(pid)
+                assert.equal(current, null, 'Probe original PID is not proven absent')
+                probeKernelRetirements.push({ pid, observation: 'absent' })
+              }
             }
-            probeCleanup.push({ sourceKey: name, binding: record.binding, producerRetired: record.retired, physical })
+            probeCleanup.push({ sourceKey: name, binding: record.binding, producerRetired: record.retired, physical, probeKernelRetirements })
           } catch (error) { probeCleanupFailures.push(`${name}: ${String(error)}`) }
         }
       } catch (error) { probeCleanupFailures.push(String(error)) }

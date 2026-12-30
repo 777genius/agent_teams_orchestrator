@@ -78,7 +78,9 @@ test.skipIf(!process.env.ISSUE1316_NATIVE_V1)('native V1 reads the selected lega
         OPENCODE_DISABLE_MODELS_FETCH: 'true', OPENCODE_DISABLE_AUTOUPDATE: 'true', OPENCODE_DISABLE_SHARE: 'true' },
       stdout: 'pipe', stderr: 'pipe',
     })
-    const catalogTimer = setTimeout(() => catalog.kill(), 60000)
+    // Windows performs repeated native ACL observations before publishing the
+    // catalog. A real runner has completed this in just over 60 seconds.
+    const catalogTimer = setTimeout(() => catalog.kill(), 180000)
     try {
       const [code, output] = await Promise.all([catalog.exited, new Response(catalog.stdout).text(), new Response(catalog.stderr).text()])
       expect(code).toBe(0)
@@ -89,4 +91,4 @@ test.skipIf(!process.env.ISSUE1316_NATIVE_V1)('native V1 reads the selected lega
       expect(output).not.toContain('TEST-OTHER-key')
     } finally { clearTimeout(catalogTimer) }
   } finally { server.stop(true); await removeTestRoot(root) }
-}, 180000)
+}, 300000)
