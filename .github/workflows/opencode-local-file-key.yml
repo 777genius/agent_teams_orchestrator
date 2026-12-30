@@ -35,3 +35,17 @@ jobs:
           src/services/opencode/OpenCodeLocalLegacyCredentialBridge.test.ts
           src/services/opencode/OpenCodeProfileSymlink.test.ts
           src/services/opencode/host/OpenCodeV2PrivateProviderFetch.test.ts
+      - name: Install the qualified native V1 fixture
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: npm install --prefix "$env:RUNNER_TEMP/TEST-opencode-v1" --no-audit --no-fund --ignore-scripts opencode-ai@1.19.6
+      - name: Test native V1 with an authenticated local provider
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+          $elevated = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          $developer = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock' -Name AllowDevelopmentWithoutDevLicense -ErrorAction SilentlyContinue).AllowDevelopmentWithoutDevLicense
+          Write-Host "Native V1 fixture: elevated=$elevated developerMode=$developer"
+          $env:ISSUE1316_NATIVE_V1 = "$env:RUNNER_TEMP/TEST-opencode-v1/node_modules/opencode-windows-x64/bin/opencode.exe"
+          bun test --timeout 90000 src/services/opencode/OpenCodeLocalLegacyCredentialBridge.native-e2e.test.ts
