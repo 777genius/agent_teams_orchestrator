@@ -8,6 +8,7 @@ import { pathToFileURL } from 'node:url'
  * TEST_OPENCODE_V2_NATIVE_BINARY=/absolute/path/to/opencode bun scripts/opencode-v2-team-native-e2e.ts
  * Optional: TEST_EVIDENCE_DIR=/absolute/output, TEST_KEEP_NATIVE_PROFILES=1.
  * TEST_LOCAL_FILE_KEY=1 exercises an app-owned local file key and verifies Bearer.
+ * TEST_ROTATE_LOCAL_FILE_KEY=1 additionally verifies refusal after key rotation.
  * Only the model HTTP and controller MCP peers are fixtures. Public production
  * readiness/launch/send/observe/transcript/stop use their normal implementations.
  * This covers the runtime protocol boundary; it does not drive the desktop UI or
@@ -19,6 +20,8 @@ assert(binary && path.isAbsolute(binary), 'Set TEST_OPENCODE_V2_NATIVE_BINARY to
 assert(['linux', 'win32'].includes(process.platform), 'This opt-in lane verifies Linux and Windows process retirement')
 const load = (relative: string) => import(pathToFileURL(path.join(repo, relative)).href)
 const localFileKey = process.env.TEST_LOCAL_FILE_KEY === '1'
+const rotateLocalFileKey = process.env.TEST_ROTATE_LOCAL_FILE_KEY === '1'
+assert(!rotateLocalFileKey || localFileKey, 'Key rotation requires the local file-key fixture')
 const modelId = localFileKey ? 'local-lab/model' : 'opencode/big-pickle', upstreamModel = 'TEST-team-native-upstream'
 const evidenceDirectory = process.env.TEST_EVIDENCE_DIR
 const save = (file: string, value: unknown) => writeFile(file, JSON.stringify(value, null, 2), { mode: 0o600 })
@@ -29,7 +32,9 @@ async function readKernelProcess(pid: number) {
   assert(Number.isSafeInteger(pid) && pid > 0)
   if (process.platform === 'win32') {
     // The independently queried creation time distinguishes a retired process
-    // from a new process that happens to reuse its PID.
+    // from a new process that happens to reuse its PID. This test keeps its
+    // bounded Bun child because the pinned Bun 1.4.2 is below node-or-bun's
+    // currently supported minimum; it does not own runtime process custody.
     const powershell = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32',
       'WindowsPowerShell', 'v1.0', 'powershell.exe')
     const script = `$p=Get-Process -Id ${pid} -ErrorAction SilentlyContinue; if ($p) { [Console]::Write($p.StartTime.ToUniversalTime().Ticks) }`
@@ -158,13 +163,13 @@ if (process.argv[2] !== 'child') {
   const url = `http://127.0.0.1:${server.port}`
   const model = { id: upstreamModel, name: 'TEST native team', cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
     tool_call: true, modalities: { input: ['text'], output: ['text'] }, limit: { context: 16384, output: 512 } }
-  let configContent: string | undefined
+  let configContent: string | undefined, credentialPath: string | undefined
   if (localFileKey) {
     const configPath = path.join(project, 'opencode.json')
     const credentialDirectory = path.join(roots.env.HOME!, '.config', 'opencode', 'agent-teams-credentials')
     await mkdir(credentialDirectory, { recursive: true, mode: 0o700 })
     const scopeHash = createHash('sha256').update(configPath).digest('hex').slice(0, 16)
-    const credentialPath = path.join(credentialDirectory, `local-lab-${scopeHash}-${crypto.randomUUID()}.key`)
+    credentialPath = path.join(credentialDirectory, `local-lab-${scopeHash}-${crypto.randomUUID()}.key`)
     await writeFile(credentialPath, 'TEST-ONLY-KEY', { mode: 0o600 })
     await writeFile(configPath, JSON.stringify({ model: modelId, provider: { 'local-lab': {
       npm: '@ai-sdk/openai-compatible', options: { baseURL: `${url}/v1`, apiKey: `{file:${credentialPath}}` }, models: { model },
@@ -178,6 +183,7 @@ if (process.argv[2] !== 'child') {
     CLAUDE_MULTIMODEL_OPENCODE_BIN_PATH: binary, CLAUDE_MULTIMODEL_DATA_HOME: path.join(roots.root, 'data/runtime'),
     CLAUDE_MULTIMODEL_CACHE_HOME: path.join(roots.root, 'cache/runtime'), CLAUDE_MULTIMODEL_AGENT_TEAMS_MCP_URL: `${url}/mcp`,
     ...(localFileKey ? { TEST_LOCAL_FILE_KEY: '1' } : { OPENCODE_CONFIG_CONTENT: configContent! }),
+    ...(rotateLocalFileKey ? { TEST_ROTATE_LOCAL_FILE_KEY: '1' } : {}),
     OPENCODE_DISABLE_AUTOUPDATE: '1', OPENCODE_DISABLE_MODELS_FETCH: '1' }
   const children: any[] = []
   const run = async (stage: string) => {
@@ -198,17 +204,26 @@ if (process.argv[2] !== 'child') {
     await run('launch')
     assert.equal(requests.length, 1, 'Session creation and silent bootstrap must not infer')
     assert.equal(requests[0].kind, 'readiness'); assert.equal(mcpCalls.length, 0)
-    await run('interact') // Separate controller process; it can only rediscover original ownership.
-    assert.equal(requests.filter(row => row.kind === 'readiness').length, 1)
-    assert.equal(requests.filter(row => row.kind === 'member-tool').length, 2)
-    assert.equal(requests.filter(row => row.kind === 'member-terminal').length, 2)
-    assert.equal(mcpCalls.length, 2); assert.equal(fixtureFailures.length, 0)
+    if (rotateLocalFileKey) {
+      assert(credentialPath)
+      await writeFile(credentialPath, 'TEST-ROTATED-KEY', { mode: 0o600 })
+      await run('rotation')
+      assert.equal(requests.length, 1, 'A rotated source cannot reach native inference')
+      assert.equal(mcpCalls.length, 0)
+    } else {
+      await run('interact') // Separate controller process; it can only rediscover original ownership.
+      assert.equal(requests.filter(row => row.kind === 'readiness').length, 1)
+      assert.equal(requests.filter(row => row.kind === 'member-tool').length, 2)
+      assert.equal(requests.filter(row => row.kind === 'member-terminal').length, 2)
+      assert.equal(mcpCalls.length, 2)
+    }
+    assert.equal(fixtureFailures.length, 0)
   } catch (error) { failure = error }
   finally {
     try { await run('stop') } catch (error) { stopFailure = error }
     await server.stop(true)
     success = failure === undefined && stopFailure === undefined && fixtureFailures.length === 0
-    const stages = Object.fromEntries(await Promise.all(['launch', 'interact', 'stop'].map(async stage =>
+    const stages = Object.fromEntries(await Promise.all(['launch', 'interact', 'rotation', 'stop'].map(async stage =>
       [stage, await read(path.join(roots.root, `TEST-${stage}-result.json`)).catch(() => null)])))
     if (evidenceDirectory) await save(path.join(evidenceDirectory, 'team-native-proof.json'), { success,
       sourceHead: process.env.PR_HEAD_SHA ?? process.env.GITHUB_SHA ?? null, bunVersion: Bun.version,
@@ -298,6 +313,18 @@ if (process.argv[2] !== 'child') {
     console.log(JSON.stringify({ event: 'TEST-native-team-launched', nativeVersion: launch.runtime.version,
       engineVersion: owned.qualification.engineVersion, members: members.map(row => ({ sessionId: row.sessionId, pid: row.runtimePid })),
       proofHash: proof.proofHash, proofProducerRetired: true }))
+  } else if (stage === 'rotation') {
+    const launch = await read(path.join(root, 'TEST-launch-result.json'))
+    const member = fixture.members[0], sessionId = launch.launch.data.members[member.name].sessionId
+    const rejected = await execute(envelope('opencode.sendMessage', { memberName: member.name,
+      runtimeSessionId: sessionId, messageId: member.messageId, deliveryAttemptId: crypto.randomUUID(),
+      preconditions: preconditions(launch.readiness.data.launchHandshake), text: 'TEST rotated key must be refused' }))
+    await save(resultFile, { rejected })
+    assert.equal(rejected.ok, true, 'The original delivery owner must report its decision')
+    assert.equal(rejected.data.accepted, false, 'A rotated key must not admit a native message')
+    assert.equal(rejected.data.promptNotSubmitted, true)
+    assert(rejected.data.diagnostics.some((item: any) => item.code === 'native_input_not_submitted'))
+    console.log(JSON.stringify({ event: 'TEST-native-team-rotation-refused' }))
   } else if (stage === 'interact') {
     const launch = await read(path.join(root, 'TEST-launch-result.json'))
     const handshake = (await call(envelope('opencode.handshake', { client, requiredCommand: 'opencode.sendMessage' }))).data

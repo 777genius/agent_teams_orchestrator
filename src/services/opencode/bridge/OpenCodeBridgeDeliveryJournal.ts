@@ -15,7 +15,7 @@ export type TeamDiagnostic = {
 
 export type SendMessageCommandData = {
   accepted: boolean
-  /** Trusted owner proved this exact input was never reserved or submitted. */
+  /** Trusted owner proved this exact input was not submitted to the native runtime. */
   promptNotSubmitted?: true
   runId?: string
   sessionId?: string

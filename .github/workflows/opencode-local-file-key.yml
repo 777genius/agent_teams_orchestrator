@@ -99,6 +99,9 @@ jobs:
               '& ' + (& $quote $bun) + ' test --timeout 90000 src/services/opencode/OpenCodeLocalLegacyCredentialBridge.native-e2e.test.ts src/services/opencode/OpenCodeProfileSymlink.test.ts'
               'if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }'
               '& ' + (& $quote $bun) + ' scripts/opencode-v2-team-native-e2e.ts'
+              'if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }'
+              '$env:TEST_ROTATE_LOCAL_FILE_KEY = ''1'''
+              '& ' + (& $quote $bun) + ' scripts/opencode-v2-team-native-e2e.ts'
               'exit $LASTEXITCODE'
             )
             $scriptPath = "$root/native-test.ps1"

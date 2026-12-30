@@ -71,6 +71,23 @@ describe('V2 composition with the existing durable app outcome authority', () =>
         status: 'prompt_submitting', safeToRetry: false, runtimePromptMessageId: identity.nativeInputID, acceptedAt: null })
     } finally { await f.close() }
   })
+  test('a proved unsubmitted native input reports the refusal without enabling replay', async () => {
+    const f = await fixture()
+    try {
+      await f.journal.reserve(base, sessionId, identity, executionHash(intent))
+      const rejected = { ...admission('not_submitted'), disposition: 'rejected' as const }
+      const data = await f.journal.commit(base, sessionId, identity,
+        { kind: 'send', admission: rejected, turn: null }, observe(null))
+      expect(data).toMatchObject({ accepted: false, promptNotSubmitted: true,
+        diagnostics: [{ code: 'native_input_not_submitted', severity: 'warning' }] })
+      expect((await f.journal.query({ requestId: identity.requestId })).record).toMatchObject({
+        status: 'prompt_submitting', safeToRetry: false })
+      expect((await f.journal.reserve(base, sessionId, identity, executionHash(intent))).action).toBe('observe')
+      await expect(f.journal.commit(base, sessionId, identity,
+        { kind: 'send', admission: { ...rejected, disposition: 'unknown' }, turn: null }, observe(null)))
+        .rejects.toThrow('original_input_conflict')
+    } finally { await f.close() }
+  })
   test('read-only original-input recovery advances acceptance and terminal facts', async () => {
     const f = await fixture()
     try {
