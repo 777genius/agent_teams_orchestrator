@@ -60,14 +60,28 @@ test('rejects a transparent wrapper with a missing target as an identity mismatc
   try {
     const wrapper = path.join(root, 'opencode')
     await writeFile(wrapper, `#!/bin/sh\nexec ${root}/missing/opencode "$@"\n`)
-    await expect(resolveOpenCodeLinuxWrapper(wrapper, 'linux')).rejects.toThrow('identity_mismatch')
+    try {
+      await resolveOpenCodeLinuxWrapper(wrapper, 'linux')
+      throw new Error('Expected identity rejection')
+    } catch (error) {
+      expect(error).toBeInstanceOf(Error)
+      expect((error as Error).message).toBe('identity_mismatch')
+      expect(((error as Error).cause as NodeJS.ErrnoException).code).toBe('ENOENT')
+    }
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 
 test('classifies a missing selected file as an identity mismatch', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'TEST-opencode-selected-missing-'))
   try {
-    await expect(resolveOpenCodeLinuxWrapper(path.join(root, 'opencode'), 'linux')).rejects.toThrow('identity_mismatch')
+    try {
+      await resolveOpenCodeLinuxWrapper(path.join(root, 'opencode'), 'linux')
+      throw new Error('Expected identity rejection')
+    } catch (error) {
+      expect(error).toBeInstanceOf(Error)
+      expect((error as Error).message).toBe('identity_mismatch')
+      expect(((error as Error).cause as NodeJS.ErrnoException).code).toBe('ENOENT')
+    }
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 
