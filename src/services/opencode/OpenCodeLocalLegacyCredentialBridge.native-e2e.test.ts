@@ -42,9 +42,9 @@ test.skipIf(!process.env.ISSUE1316_NATIVE_V1)('native V1 reads the selected lega
       { headers: { 'content-type': 'text/event-stream' } })
   } })
   try {
-    const home = join(root, 'home'), project = join(root, 'project'), data = join(root, 'data')
+    const home = join(root, 'home'), project = join(root, 'project'), data = join(root, 'data'), temp = join(root, 'temp')
     const directory = join(home, '.config', 'opencode', 'agent-teams-credentials')
-    await mkdir(directory, { recursive: true, mode: 0o700 }); await mkdir(project); await mkdir(join(data, 'opencode'), { recursive: true })
+    await mkdir(directory, { recursive: true, mode: 0o700 }); await mkdir(project); await mkdir(temp); await mkdir(join(data, 'opencode'), { recursive: true })
     const configPath = join(project, 'opencode.json')
     const scopeHash = createHash('sha256').update(configPath).digest('hex').slice(0, 16)
     const filename = `local-lab-${scopeHash}-${randomUUID()}.key`
@@ -53,7 +53,8 @@ test.skipIf(!process.env.ISSUE1316_NATIVE_V1)('native V1 reads the selected lega
     await writeFile(configPath, JSON.stringify({ provider: { 'local-lab': { npm: '@ai-sdk/openai-compatible', name: 'TEST local',
       options: { baseURL: `http://127.0.0.1:${server.port}/v1`, apiKey: `{file:~/.config/opencode/agent-teams-credentials/${filename}}` },
       models: { model: { name: 'test', limit: { context: 8192, output: 128 } } } } } }))
-    const env = { HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, '.config'), XDG_DATA_HOME: data,
+    const env = { HOME: home, USERPROFILE: home, APPDATA: join(root, 'appdata'), LOCALAPPDATA: join(root, 'localappdata'),
+      TMPDIR: temp, TMP: temp, TEMP: temp, XDG_CONFIG_HOME: join(home, '.config'), XDG_DATA_HOME: data,
       XDG_CACHE_HOME: join(root, 'cache'), PATH: process.env.PATH,
       CLAUDE_MULTIMODEL_AGENT_TEAMS_MCP_ENTRY: join(root, 'TEST-mcp-entry.js'),
       CLAUDE_MULTIMODEL_DATA_HOME: join(root, 'runtime-data'), CLAUDE_MULTIMODEL_CACHE_HOME: join(root, 'runtime-cache') }
@@ -72,7 +73,9 @@ test.skipIf(!process.env.ISSUE1316_NATIVE_V1)('native V1 reads the selected lega
     } finally { clearTimeout(timer) }
     // An interrupted catalog preparation can leave its home but no staged key.
     // Exercise the real catalog command's preidentity gate and recovery.
-    const catalogScope = await resolveOpenCodeProfileScope({ projectPath: project, selectedModel: 'local-lab/catalog', purpose: 'catalog', env })
+    const catalogEnv = { ...process.env, ...env, CLAUDE_MULTIMODEL_OPENCODE_BIN_PATH: process.env.ISSUE1316_NATIVE_V1!,
+      OPENCODE_DISABLE_MODELS_FETCH: 'true', OPENCODE_DISABLE_AUTOUPDATE: 'true', OPENCODE_DISABLE_SHARE: 'true' }
+    const catalogScope = await resolveOpenCodeProfileScope({ projectPath: project, selectedModel: 'local-lab/catalog', purpose: 'catalog', env: catalogEnv })
     const catalogManager = new OpenCodeProfileManager()
     const catalogProfile = await catalogManager.prepareProfile(project, { profileScope: catalogScope })
     const staged = join(catalogProfile.homePath, '.config', 'opencode', 'agent-teams-credentials', filename)
@@ -82,8 +85,7 @@ test.skipIf(!process.env.ISSUE1316_NATIVE_V1)('native V1 reads the selected lega
     // the unrelated auth store contains a different key for this provider.
     const catalog = Bun.spawn([process.execPath, join(import.meta.dir, '../../entrypoints/cli.tsx'),
       'runtime', 'providers', 'models', '--runtime', 'opencode', '--provider', 'local-lab', '--json'], {
-      cwd: project, env: { ...process.env, ...env, CLAUDE_MULTIMODEL_OPENCODE_BIN_PATH: process.env.ISSUE1316_NATIVE_V1!,
-        OPENCODE_DISABLE_MODELS_FETCH: 'true', OPENCODE_DISABLE_AUTOUPDATE: 'true', OPENCODE_DISABLE_SHARE: 'true' },
+      cwd: project, env: catalogEnv,
       stdout: 'pipe', stderr: 'pipe',
     })
     // Windows performs repeated native ACL observations before publishing the
