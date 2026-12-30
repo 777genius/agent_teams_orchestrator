@@ -83,7 +83,8 @@ test.skipIf(!process.env.ISSUE1316_NATIVE_V1)('native V1 reads the selected lega
     const catalogTimer = setTimeout(() => { catalogTimedOut = true; catalog.kill() }, 180000)
     try {
       const [code, output, errors] = await Promise.all([catalog.exited, new Response(catalog.stdout).text(), new Response(catalog.stderr).text()])
-      console.log('TEST-CATALOG-OBSERVATION', JSON.stringify({ code, catalogTimedOut, elapsedMs: Date.now() - catalogStarted, authorized, rejected, stdoutBytes: output.length, stderrBytes: errors.length, reportedTimeout: /timeout|timed out/i.test(errors), reportedAcl: /acl|permission|access denied/i.test(errors), reportedNetwork: /network|socket|connect/i.test(errors) }))
+      const aclDurations = [...errors.matchAll(/TEST_ACL_MS=(\d+)/g)].map(match => Number(match[1]))
+      console.log('TEST-CATALOG-OBSERVATION', JSON.stringify({ aclCount: aclDurations.length, aclTotalMs: aclDurations.reduce((a, b) => a + b, 0), aclMaxMs: Math.max(0, ...aclDurations), code, catalogTimedOut, elapsedMs: Date.now() - catalogStarted, authorized, rejected, stdoutBytes: output.length, stderrBytes: errors.length, reportedTimeout: /timeout|timed out/i.test(errors), reportedAcl: /acl|permission|access denied/i.test(errors), reportedNetwork: /network|socket|connect/i.test(errors) }))
       expect(code).toBe(0)
       const result = JSON.parse(output) as { models: { providerId: string; catalogState: string; models: { modelId: string }[] } }
       expect(result.models).toMatchObject({ providerId: 'local-lab', catalogState: 'fresh' })

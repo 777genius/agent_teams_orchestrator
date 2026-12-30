@@ -144,9 +144,12 @@ export const runWindowsMcpAclScript: WindowsAclRunner = (script) => {
 };
 
 export async function runWindowsMcpAclScriptAsync(script: string): Promise<string> {
-  const { executable, args, options } = windowsMcpAclCommand(script);
-  const { stdout } = await execFileAsync(executable, args, options);
-  return stdout;
+  const start = Date.now();
+  try {
+    const { executable, args, options } = windowsMcpAclCommand(script);
+    const { stdout } = await execFileAsync(executable, args, options);
+    return stdout;
+  } finally { process.stderr.write('TEST_ACL_MS=' + (Date.now() - start) + '\n'); }
 }
 
 /** Read effective filesystem ACLs; failure/malformed output fails closed. No credential is passed to a process. */
