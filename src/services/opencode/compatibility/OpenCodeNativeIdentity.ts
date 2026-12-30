@@ -6,6 +6,7 @@ import { classifyOpenCodeReadGeneration, type OpenCodeReadGeneration } from './O
 import { resolveOpenCodeV2EngineVersion, openCodeV2Dialect, type OpenCodeV2Dialect, type OpenCodeV2Pin } from './OpenCodeV2Registry.js'
 import { createOpenCodeVersionReadRoots } from '../profile/OpenCodeV2ManagedConfig.js'
 import { readOpenCodeOwnedVersion } from './OpenCodeVersionProbe.js'
+import { resolveOpenCodeLinuxWrapper } from './OpenCodeLinuxWrapper.js'
 
 export type OpenCodeV2NativeIdentity = {
   generation: 'v2'; version: OpenCodeV2Pin
@@ -112,7 +113,8 @@ export async function inspectOpenCodeReadSelection(signal?: AbortSignal, onAcqui
   if (!selected) return { path: null, policy: { generation: 'unsupported', version: null }, native: null, fingerprint: null }
   onAcquisitionStarted?.()
   signal?.throwIfAborted()
-  const executablePath = await filesystem.realpath(selected)
+  const originalPath = await filesystem.realpath(selected)
+  const executablePath = await resolveOpenCodeLinuxWrapper(originalPath)
   signal?.throwIfAborted()
   const executableSha256 = await hashOpenCodeNativeExecutable(executablePath, signal)
   signal?.throwIfAborted()
@@ -120,7 +122,17 @@ export async function inspectOpenCodeReadSelection(signal?: AbortSignal, onAcqui
   const output = await readOpenCodeOwnedVersion(executablePath, roots, signal, acquisitionDeadlineMs)
   signal?.throwIfAborted()
   const policy = classifyOpenCodeReadGeneration(output)
-  if (policy.generation !== 'v2') return { path: executablePath, policy, native: null, fingerprint: executableSha256 }
+  if (policy.generation !== 'v2') {
+    if (originalPath === executablePath) return { path: executablePath, policy, native: null, fingerprint: executableSha256 }
+    // V1 consumers revalidate the originally selected wrapper and its digest.
+    // Probe it independently to retain the legacy identity and reject a raced V2 switch.
+    const fingerprint = await hashOpenCodeNativeExecutable(originalPath, signal)
+    const originalRoots = await createOpenCodeVersionReadRoots()
+    const originalPolicy = classifyOpenCodeReadGeneration(await readOpenCodeOwnedVersion(originalPath, originalRoots, signal, acquisitionDeadlineMs))
+    signal?.throwIfAborted()
+    if (originalPolicy.generation === 'v2') throw new Error('identity_mismatch')
+    return { path: originalPath, policy: originalPolicy, native: null, fingerprint }
+  }
   const metadata = await readOpenCodeNativePackageMetadata(executablePath)
   signal?.throwIfAborted()
   if (metadata !== undefined && (metadata === null || typeof metadata !== 'object' || !('name' in metadata) || !('version' in metadata) ||
@@ -140,6 +152,14 @@ export async function inspectOpenCodeReadSelection(signal?: AbortSignal, onAcqui
     if (process.platform === 'linux' ? magic !== '7f454c46' : process.platform === 'win32' ? !magic.startsWith('4d5a') :
       !['cffaedfe', 'cefaedfe', 'feedfacf', 'feedface', 'cafebabe', 'bebafeca'].includes(magic)) throw new Error('identity_mismatch')
   } finally { await binary.close() }
+  signal?.throwIfAborted()
+  try {
+    if (await filesystem.realpath(selected) !== originalPath ||
+        await resolveOpenCodeLinuxWrapper(originalPath) !== executablePath) throw new Error('identity_mismatch')
+  } catch (cause) {
+    if (cause instanceof Error && cause.message === 'identity_mismatch') throw cause
+    throw new Error('identity_mismatch', { cause })
+  }
   signal?.throwIfAborted()
   const engineVersion = resolveOpenCodeV2EngineVersion(policy.version) ?? policy.version
   return { path: executablePath, policy, fingerprint: executableSha256,
