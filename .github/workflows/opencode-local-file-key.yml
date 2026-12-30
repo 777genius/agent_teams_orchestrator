@@ -20,14 +20,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+            bun: 1.4.2
+          - os: macos-latest
+            bun: 1.4.4
+          - os: windows-latest
+            bun: 1.4.3
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.2
+          bun-version: ${{ matrix.bun }}
       - run: bun install --frozen-lockfile --ignore-scripts
       - name: Test file custody, provider fence and directory migration
         run: >-
@@ -111,7 +117,7 @@ jobs:
             $credential = [pscredential]::new($account, $password)
             $process = Start-Process (Get-Command pwsh).Source -Credential $credential -Wait -PassThru -ArgumentList @('-NoProfile', '-File', $scriptPath) -RedirectStandardOutput "$root/out.log" -RedirectStandardError "$root/err.log"
             Get-Content "$root/out.log", "$root/err.log"
-            if ($process.ExitCode -ne 0) { throw "Unprivileged native V1 test failed: $($process.ExitCode)" }
+            if ($process.ExitCode -ne 0) { throw "Unprivileged native compatibility test failed: $($process.ExitCode)" }
           } finally {
             Set-ItemProperty $key -Name AllowDevelopmentWithoutDevLicense -Value $original
             Remove-LocalUser -Name $name -ErrorAction SilentlyContinue
