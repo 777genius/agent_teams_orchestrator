@@ -1,3 +1,4 @@
+import { buildOpenCodeMessagePageCursor } from './OpenCodeMessagePageCursor.js'
 import { OPEN_CODE_LOADING_TIMEOUT_MS } from './OpenCodeLoadingBudget.js'
 import { readOpenCodeBoundedHttpResponse } from './OpenCodeBoundedHttpResponse.js'
 import { productionOpenCodeFetch } from './native/OpenCodeNativeRequestLease.js'
@@ -327,9 +328,9 @@ export class OpenCodeClientFactory {
                 const found = messages.find(message => message.info.id === messageID)
                 if (found) return found
                 if (messages.length < 50) return null
-                const oldest = messages[0]?.info.id
-                if (typeof oldest !== 'string' || oldest === before) throw new Error('Invalid native pagination boundary')
-                before = oldest
+                const cursor = buildOpenCodeMessagePageCursor(messages[0])
+                if (!cursor || cursor === before) throw new Error('Invalid native pagination boundary')
+                before = cursor
               }
               throw new Error('Native message lookup pagination budget exhausted; completeness unknown')
             }

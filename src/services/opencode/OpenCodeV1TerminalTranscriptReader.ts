@@ -1,5 +1,6 @@
 import { productionOpenCodeFetch } from './native/OpenCodeNativeRequestLease.js'
 import { OpenCodeV1ReadUnavailableError, readOpenCodeBoundedHttpResponse } from './OpenCodeBoundedHttpResponse.js'
+import { buildOpenCodeMessagePageCursor } from './OpenCodeMessagePageCursor.js'
 import { openCodeTranscriptProjector } from './OpenCodeTranscriptProjector.js'
 import type { OpenCodeSseFetch } from './OpenCodeSseEventStream.js'
 import type { OpenCodeMessage } from './types.js'
@@ -63,7 +64,9 @@ export async function readOpenCodeV1TerminalTranscript(params: {
         messages = [...raw as OpenCodeMessage[], ...messages]
         if (params.runtimePromptMessageId && messages.some(message => message.info.id === params.runtimePromptMessageId && message.info.role === 'user')) return messages
         if (raw.length < LIMIT) return messages
-        before = String(record(record(raw[0])?.info)?.id)
+        const cursor = buildOpenCodeMessagePageCursor(raw[0] as OpenCodeMessage)
+        if (!cursor) throw new Error('Missing native pagination boundary')
+        before = cursor
       }
       throw new Error('Native anchor/window pagination budget exhausted; completeness unknown')
     }
