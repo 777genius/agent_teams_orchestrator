@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { OPEN_CODE_NATIVE_EXECUTABLE_MAX_BYTES } from './OpenCodeNativeFileLimits.js'
 import filesystem, { lstat, open, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { resolveOpenCodeBinaryPath } from '../OpenCodeBinaryResolver.js'
@@ -58,7 +59,7 @@ export function hashOpenCodeFile(file: string, signal?: AbortSignal): Promise<st
 
 /** Native CLI files share the desktop installer's 350 MiB bound; graph/auth files do not. */
 export function hashOpenCodeNativeExecutable(file: string, signal?: AbortSignal): Promise<string> {
-  return hashOpenCodeFileWithinLimit(file, 350 * 1024 * 1024, 1024 * 1024, signal)
+  return hashOpenCodeFileWithinLimit(file, OPEN_CODE_NATIVE_EXECUTABLE_MAX_BYTES, 1024 * 1024, signal)
 }
 
 async function hashOpenCodeFileWithinLimit(file: string, maximumBytes: number, readChunkBytes: number, signal?: AbortSignal): Promise<string> {

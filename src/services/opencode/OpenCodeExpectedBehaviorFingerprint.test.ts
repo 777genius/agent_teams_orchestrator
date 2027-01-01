@@ -103,6 +103,21 @@ describe('OpenCode expected behavior fingerprint v2', () => {
     expect(JSON.stringify(first)).not.toContain('top-secret')
   })
 
+  test('uses the already protected private-auth identity instead of hashing credential bytes', async () => {
+    const scope = { purpose: 'launch_runtime' as const, providerId: 'local-lab', configFingerprint: 'e'.repeat(64),
+      selectedAuthIdentity: `known:${'a'.repeat(64)}` as const, scopeToken: 'f'.repeat(64) }
+    const build = (key: string, managedAuthFingerprint: string) => buildOpenCodeExpectedBehaviorEvidence({
+      profile: { ...profile(), profileScope: scope, authoritySourceFingerprint: '1'.repeat(64),
+        managedAuthKdf: { version: 1, salt: '0123456789abcdeffedcba9876543210' }, managedAuthFingerprint },
+      fullModelId: 'local-lab/model', effectiveConfigFingerprint: 'd'.repeat(64),
+      readCredential: async () => ({ type: 'api', key }),
+    })
+    const first = await build('TEST-secret', '2'.repeat(64))
+    expect(await build('TEST-another', '2'.repeat(64))).toEqual(first)
+    expect((await build('TEST-secret', '3'.repeat(64))).expectedBehaviorFingerprint).not.toBe(first.expectedBehaviorFingerprint)
+    expect(JSON.stringify(first)).not.toContain('TEST-secret')
+  })
+
   test('folds scoped authority-source rotation into the opaque auth component without v2 drift', async () => {
     const build = (authoritySourceFingerprint: string) => buildOpenCodeExpectedBehaviorEvidence({
       profile: {

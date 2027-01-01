@@ -8,6 +8,8 @@ import { hashOpenCodeFile, hashOpenCodeNativeExecutable, readOpenCodePackageMani
 import { assertExecutionSelectedModel, executionAssert, executionHash, executionRecord,
   type ExecutionSelectedModel, type ExecutionBirth } from '../execution/OpenCodeV2ExecutionContracts.js'
 import { verifyOpenCodeV2ServerGraph } from './OpenCodeV2ServerGraph.js'
+import type { OpenCodePrivateAuthKdf } from '../OpenCodePrivateAuthFingerprint.js'
+import type { OpenCodeLocalAuthorityDescriptor } from '../OpenCodeLocalAuthorityDescriptor.js'
 import { resolveOpenCodeV2Delivery, verifyOpenCodeV2DeliveryFile, assertOpenCodeV2DeliveryFileRow,
   type OpenCodeV2DeliveryBinding } from './OpenCodeV2DeliveryManifest.js'
 
@@ -26,7 +28,8 @@ export type SelectedExecutionProfile = Readonly<{
   epoch: string; root: string; directory: string; databasePath: string
   env: Readonly<Record<string, string>>; envSha256: string
   config: Readonly<{ directory: string; content: string; sha256: string }>
-  authSha256?: string; models?: Readonly<{ path: string; sha256: string }>; selection: ExecutionSelection
+  authSha256?: string; privateAuth?: Readonly<{ fingerprint: string; kdf: OpenCodePrivateAuthKdf; source: OpenCodeLocalAuthorityDescriptor }>
+  models?: Readonly<{ path: string; sha256: string }>; selection: ExecutionSelection
 }>
 
 export type CatalogExecutionProfile = Omit<SelectedExecutionProfile, 'selection'> & Readonly<{ selection: Readonly<{ purpose: 'catalog' }> }>

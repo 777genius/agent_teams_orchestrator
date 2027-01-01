@@ -11,6 +11,8 @@ import { readFile, realpath } from 'node:fs/promises'
 import path from 'node:path'
 import { resolveOpenCodeV2ExecutionDelivery } from '../host/OpenCodeV2ExecutionDelivery.js'
 import { assertExecutionPlatformAvailable } from '../host/OpenCodeV2ExecutionPlatform.js'
+import { assertOpenCodeV2PrivateAuthority, isOpenCodeV2PrivateAuthorityFailure } from '../host/OpenCodeV2PrivateAuthority.js'
+import { selectedOpenCodeV2PrivateProviderURL } from '../host/OpenCodeV2PrivateProviderFetch.js'
 import { OpenCodeV2AdmissionService, type QueueIntent } from '../execution/OpenCodeV2AdmissionService.js'
 import { isMutableExecutionReadback } from '../execution/OpenCodeV2TerminalSettlement.js'
 import { OpenCodeV2AdmissionStore } from '../execution/OpenCodeV2AdmissionStore.js'
@@ -121,7 +123,11 @@ export class OpenCodeV2RunOwner {
   }
   private context(member: RunMemberPlan, deadline = this.plan.deadline, signal?: AbortSignal): ExecutionContext {
     return { teamId: this.plan.binding.teamId, runId: this.plan.binding.runId, laneId: member.laneId,
-      memberId: member.memberId, deadline, ...(signal ? { signal } : {}) }
+      memberId: member.memberId, deadline, ...(signal ? { signal } : {}),
+      ...(member.profile.privateAuth ? { beforePromptSubmission: async (requestSignal: AbortSignal) => {
+        await assertOpenCodeV2PrivateAuthority(member.profile, deadline, requestSignal)
+        executionAssert(this.state === 'active' && !requestSignal.aborted && deadline > Date.now(), 'run_stopped')
+      } } : {}) }
   }
   private statuses(): RunMemberStatus[] {
     return this.plan.members.map(plan => {
@@ -220,6 +226,7 @@ export class OpenCodeV2RunOwner {
     let controllerMcp: RunInitializationFacts['controllerMcp']
     executionAssert(this.state === 'starting' && !this.initializationAbort.signal.aborted &&
       Date.now() < initializationDeadline, 'run_stopped')
+    await assertOpenCodeV2PrivateAuthority(memberPlan.profile, initializationDeadline, this.initializationAbort.signal)
     const lease = this.pendingLeases.get(memberPlan.memberId) ?? await this.acquireMember(memberPlan, initializationDeadline)
     let member: Member | undefined
     const initializationTimer = setTimeout(() => this.initializationAbort.abort(new Error('run_initialization_timeout')), initializationDeadline - Date.now())
@@ -447,12 +454,15 @@ export class OpenCodeV2RunOwner {
         executionAssert(probe && probe.memberId === member.plan.memberId && member.probeAuthority, 'probe_not_owned')
         const service = new OpenCodeV2AdmissionService(client, member.store, member.authority)
         try {
+          await assertOpenCodeV2PrivateAuthority(member.plan.profile, deadline, signal)
           const admission = await service.settleOriginalInput(probe.intent)
           const evidence = await buildOwnedV2ProbeProof({ client, authority: member.authority, captured: member.probeAuthority,
             intent: probe.intent, admission, expectedText: probe.expectedText, capabilitySnapshotId: probe.capabilitySnapshotId,
             unattendedTeam: probe.unattendedTeam === true })
           return { kind: 'probeEvidence', ...evidence }
         } catch (failure) {
+          if (isOpenCodeV2PrivateAuthorityFailure(failure))
+            return { kind: 'probeEvidence', proof: null, failure: 'native_selected_authority_unavailable' }
           // The same original may still be streaming. No resubmission, release
           // or catch-side journal write; the next bounded read retains its IDs.
           if (isMutableExecutionReadback(failure)) return { kind: 'probeEvidence', proof: null, failure: null }
@@ -500,7 +510,10 @@ export class OpenCodeV2RunOwner {
           await this.persistIntents()
           executionAssert(this.state === 'active', 'run_stopped')
           executionAssert(!signal.aborted && deadline > Date.now(), 'run_operation_timeout')
-        })
+        }, member.plan.profile.privateAuth ? async () => {
+          await assertOpenCodeV2PrivateAuthority(member.plan.profile, deadline, signal)
+          executionAssert(this.state === 'active' && !signal.aborted && deadline > Date.now(), 'run_stopped')
+        } : undefined)
         return { kind: 'send', admission, turn: null }
       }
       executionAssert(request.operation === 'observe', 'run_operation_invalid')
@@ -508,6 +521,7 @@ export class OpenCodeV2RunOwner {
       executionAssert(original, 'run_original_input_unknown'); intent = original
       executionAssert(!request.intent || executionHash(request.intent) === executionHash(original), 'run_intent_conflict')
       const admission = await admissions.settleOriginalInput(intent)
+      if (admission.state === 'not_submitted') return { kind: 'observe', admission, turn: null }
       const cut = await this.cut(client, id)
       // Refresh the owned transport schema proof and native connection before publishing effects.
       member.controllerTools = await readOwnedControllerTools(client, member.plan.profile, member.plan.controllerMcpName, deadline, signal)
@@ -703,6 +717,17 @@ export async function launchExplicitOpenCodeV2Run(plan: RunLaunchPlan): Promise<
   // An entry-time expiry is also definitely before spawn, rather than an invalid lifetime.
   if (Number.isSafeInteger(plan.deadline) && plan.deadline <= Date.now()) assertUnspawnedRunDeadline(plan)
   validateRunLaunchPlan(plan)
+  // The child-side inference fence supports only the qualified adapter.
+  // Refuse other adapters before spawn so owned profiles can be retired.
+  try {
+    for (const member of plan.members) {
+      if (member.profile.privateAuth) selectedOpenCodeV2PrivateProviderURL(member.profile)
+    }
+  } catch {
+    const error = new Error('run_private_local_auth_unsupported')
+    notStartedFailures.set(error, Object.freeze({ bindingHash: executionHash(plan.binding) }))
+    throw error
+  }
   assertExecutionPlatformAvailable()
   executionAssert(process.versions.bun === openCodeBunVersion(), 'run_source_bun_required')
   executionAssert(await realpath(plan.source.bunPath) === plan.source.bunPath && sha(await readFile(plan.source.bunPath)) === plan.source.bunSha256, 'run_source_changed')

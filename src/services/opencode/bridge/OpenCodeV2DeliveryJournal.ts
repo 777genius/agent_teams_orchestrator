@@ -146,6 +146,15 @@ export class OpenCodeV2DeliveryJournal {
       const accepted = admission.state === 'accepted'
       const data: SendMessageCommandData = { accepted, runId: base.runId ?? undefined, sessionId,
         memberName: base.memberName, runtimePromptMessageId: identity.nativeInputID, responseObservation: observation, diagnostics: [] }
+      if (admission.state === 'not_submitted') {
+        executionAssert(admission.disposition === 'rejected' && admission.complete === false && result.turn === null,
+          'original_input_conflict')
+        // This is the original owner's durable pre-submission decision. Keep the
+        // journal fenced against replay while explaining the observed refusal.
+        data.promptNotSubmitted = true
+        data.diagnostics = [{ code: 'native_input_not_submitted', severity: 'warning',
+          message: 'The message was not sent. Check the provider configuration or key before trying again.' }]
+      }
       if (accepted) {
         const terminal = result.turn !== null && ['succeeded', 'failed', 'cancelled'].includes(result.turn.state)
         await markSendMessageOutcome(base, { status: terminal ? 'turn_observed' : 'prompt_accepted', sessionId,

@@ -3,6 +3,7 @@ import path from 'node:path'
 import { realpath } from 'node:fs/promises'
 import { buildOpenCodeExecutionProof } from '../OpenCodeExecutionProof.js'
 import { hashOpenCodeFile } from '../compatibility/OpenCodeNativeIdentity.js'
+import { fingerprintOpenCodePrivateAuthFile } from '../OpenCodePrivateAuthFileFingerprint.js'
 import { readOriginalTerminal, requireOriginalTerminalCut } from '../execution/OpenCodeV2TerminalSettlement.js'
 import { executionAssert, executionHash, executionRecord, type AdmissionRecord, type SessionAuthority } from '../execution/OpenCodeV2ExecutionContracts.js'
 import { requireExecutionEndpoint } from '../host/OpenCodeV2ExecutionHost.js'
@@ -14,6 +15,9 @@ import type { RunProbeFailure } from './OpenCodeV2RunTypes.js'
 
 export type ProbeAuthority = Readonly<{ profile: OpenCodePreparedProfile; configFingerprint: string; authFingerprint: string }>
 const captures = new WeakSet<object>()
+const fingerprintAuth = (profile: OpenCodePreparedProfile) => profile.managedAuthKdf
+  ? fingerprintOpenCodePrivateAuthFile(profile.managedAuthPath, profile.managedAuthKdf)
+  : hashOpenCodeFile(profile.managedAuthPath)
 function selectedDocument(entries: ExecutionJson[], profile: OpenCodePreparedProfile): void {
   executionAssert(entries.some(entry => {
     const row = executionRecord(entry)
@@ -28,7 +32,7 @@ export async function captureOwnedV2ProbeAuthority(client: ExecutionBridgeClient
     profile.managedAuthPath === path.join(client.authority.profileRoot, 'data/opencode/auth.json') &&
     await realpath(profile.profileRootPath) === profile.profileRootPath, 'probe_profile_authority_changed')
   const config = await client.config(); selectedDocument(config, profile)
-  const authFingerprint = await hashOpenCodeFile(profile.managedAuthPath)
+  const authFingerprint = await fingerprintAuth(profile)
   executionAssert(authFingerprint === profile.managedAuthFingerprint, 'probe_selected_auth_changed')
   const capture = Object.freeze({ profile: structuredClone(profile), configFingerprint: executionHash(config), authFingerprint })
   captures.add(capture); return capture
@@ -72,7 +76,7 @@ export async function buildOwnedV2ProbeProof(input: { client: ExecutionBridgeCli
   executionAssert(client.config, 'probe_config_readback_unavailable')
   const config = await client.config(); selectedDocument(config, captured.profile)
   executionAssert(executionHash(config) === captured.configFingerprint &&
-    await hashOpenCodeFile(captured.profile.managedAuthPath) === captured.authFingerprint, 'probe_selected_authority_changed')
+    await fingerprintAuth(captured.profile) === captured.authFingerprint, 'probe_selected_authority_changed')
   const endpoint = requireExecutionEndpoint(client.authority)
   const host = { hostKey: authority.host.hostInstanceId, profileRootKey: captured.profile.profileRootKey,
     projectPath: authority.host.directory, projectBehaviorFingerprint: captured.profile.projectBehaviorFingerprint,

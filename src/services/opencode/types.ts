@@ -67,6 +67,7 @@ export type OpenCodePreparedProfile = {
   sourceAuthPath: string | null
   sourceAuthFingerprint: string | null
   managedAuthFingerprint: string | null
+  managedAuthKdf?: Readonly<{ version: 1; salt: string }>
   selectedSourceAuthIdentity?: 'absent' | 'error' | `known:${string}`
   selectedManagedAuthIdentity?: 'absent' | 'error' | `known:${string}`
   authoritySourceFingerprint?: string | null

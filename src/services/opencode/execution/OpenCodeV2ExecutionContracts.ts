@@ -31,6 +31,8 @@ export type ExecutionAuthority = Readonly<{
 export type ExecutionContext = Readonly<{
   teamId: string; runId: string; laneId: string; memberId: string
   deadline: number; signal?: AbortSignal
+  /** Process-local fence, never serialized or supplied by a control request. */
+  beforePromptSubmission?: (signal: AbortSignal) => Promise<void>
 }>
 export type ExecutionSelectedModel = Readonly<{ providerID: string; id: string; variant?: string }>
 export type SessionAuthority = Readonly<{

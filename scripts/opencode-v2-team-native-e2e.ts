@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import path from 'node:path'
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { pathToFileURL } from 'node:url'
+import { observeWindowsPid } from './lib/windows-pid-absence.js'
 
 /** Opt-in protocol1 team E2E, using genuine native processes, sessions and proof.
  * TEST_OPENCODE_V2_NATIVE_BINARY=/absolute/path/to/opencode bun scripts/opencode-v2-team-native-e2e.ts
  * Optional: TEST_EVIDENCE_DIR=/absolute/output, TEST_KEEP_NATIVE_PROFILES=1.
+ * TEST_LOCAL_FILE_KEY=1 exercises an app-owned local file key and verifies Bearer.
+ * TEST_ROTATE_LOCAL_FILE_KEY=1 additionally verifies refusal after key rotation.
  * Only the model HTTP and controller MCP peers are fixtures. Public production
  * readiness/launch/send/observe/transcript/stop use their normal implementations.
  * This covers the runtime protocol boundary; it does not drive the desktop UI or
@@ -14,9 +18,12 @@ import { pathToFileURL } from 'node:url'
 const repo = process.env.TEST_RUNTIME_REPO ?? path.resolve(import.meta.dir, '..')
 const binary = process.env.TEST_OPENCODE_V2_NATIVE_BINARY
 assert(binary && path.isAbsolute(binary), 'Set TEST_OPENCODE_V2_NATIVE_BINARY to a genuine supported CLI')
-assert.equal(process.platform, 'linux', 'This opt-in lane verifies Linux process-group retirement')
+assert(['linux', 'win32'].includes(process.platform), 'This opt-in lane verifies Linux and Windows process retirement')
 const load = (relative: string) => import(pathToFileURL(path.join(repo, relative)).href)
-const modelId = 'opencode/big-pickle', upstreamModel = 'TEST-team-native-upstream'
+const localFileKey = process.env.TEST_LOCAL_FILE_KEY === '1'
+const rotateLocalFileKey = process.env.TEST_ROTATE_LOCAL_FILE_KEY === '1'
+assert(!rotateLocalFileKey || localFileKey, 'Key rotation requires the local file-key fixture')
+const modelId = localFileKey ? 'local-lab/model' : 'opencode/big-pickle', upstreamModel = 'TEST-team-native-upstream'
 const evidenceDirectory = process.env.TEST_EVIDENCE_DIR
 const save = (file: string, value: unknown) => writeFile(file, JSON.stringify(value, null, 2), { mode: 0o600 })
 const read = (file: string) => readFile(file, 'utf8').then(JSON.parse)
@@ -24,6 +31,8 @@ const read = (file: string) => readFile(file, 'utf8').then(JSON.parse)
 // or PID alone as the oracle. An unreadable live process is unknown, never gone.
 async function readKernelProcess(pid: number) {
   assert(Number.isSafeInteger(pid) && pid > 0)
+  if (process.platform === 'win32') return observeWindowsPid(pid)
+
   let stat: string
   try { stat = await readFile(`/proc/${pid}/stat`, 'utf8') }
   catch (error) {
@@ -86,7 +95,7 @@ if (process.argv[2] !== 'child') {
         return Response.json({ jsonrpc: '2.0', id: body.id, result })
       }
       assert.equal(url.pathname, '/v1/chat/completions'); assert.equal(request.method, 'POST')
-      assert.equal(request.headers.get('authorization'), 'Bearer public')
+      assert.equal(request.headers.get('authorization'), localFileKey ? 'Bearer TEST-ONLY-KEY' : 'Bearer public')
       assert.equal(request.headers.get('x-opencode-client'), 'agent-teams-execution')
       const body: any = await request.json(); assert.equal(body.stream, true)
       const messages = JSON.stringify(body.messages), tools: string[] = (body.tools ?? []).map((tool: any) => tool.function?.name).sort()
@@ -136,14 +145,30 @@ if (process.argv[2] !== 'child') {
     } catch (error) { fixtureFailures.push(String(error)); return new Response('TEST fixture mismatch', { status: 400 }) }
   } })
   const url = `http://127.0.0.1:${server.port}`
-  const config = { model: modelId, provider: { opencode: { options: { baseURL: `${url}/v1` }, models: { 'big-pickle': {
-    id: upstreamModel, name: 'TEST native team', cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
-    tool_call: true, modalities: { input: ['text'], output: ['text'] }, limit: { context: 16384, output: 512 },
-  } } } } }
+  const model = { id: upstreamModel, name: 'TEST native team', cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
+    tool_call: true, modalities: { input: ['text'], output: ['text'] }, limit: { context: 16384, output: 512 } }
+  let configContent: string | undefined, credentialPath: string | undefined
+  if (localFileKey) {
+    const configPath = path.join(project, 'opencode.json')
+    const credentialDirectory = path.join(roots.env.HOME!, '.config', 'opencode', 'agent-teams-credentials')
+    await mkdir(credentialDirectory, { recursive: true, mode: 0o700 })
+    const scopeHash = createHash('sha256').update(configPath).digest('hex').slice(0, 16)
+    credentialPath = path.join(credentialDirectory, `local-lab-${scopeHash}-${crypto.randomUUID()}.key`)
+    await writeFile(credentialPath, 'TEST-ONLY-KEY', { mode: 0o600 })
+    await writeFile(configPath, JSON.stringify({ model: modelId, provider: { 'local-lab': {
+      npm: '@ai-sdk/openai-compatible', options: { baseURL: `${url}/v1`, apiKey: `{file:${credentialPath}}` }, models: { model },
+    } } }), { mode: 0o600 })
+  } else {
+    configContent = JSON.stringify({ model: modelId, provider: { opencode: {
+      options: { baseURL: `${url}/v1` }, models: { 'big-pickle': model },
+    } } })
+  }
   const env = { ...roots.env, NODE_ENV: 'test', TEST_RUNTIME_REPO: repo, TEST_OPENCODE_V2_NATIVE_BINARY: binary,
     CLAUDE_MULTIMODEL_OPENCODE_BIN_PATH: binary, CLAUDE_MULTIMODEL_DATA_HOME: path.join(roots.root, 'data/runtime'),
     CLAUDE_MULTIMODEL_CACHE_HOME: path.join(roots.root, 'cache/runtime'), CLAUDE_MULTIMODEL_AGENT_TEAMS_MCP_URL: `${url}/mcp`,
-    OPENCODE_CONFIG_CONTENT: JSON.stringify(config), OPENCODE_DISABLE_AUTOUPDATE: '1', OPENCODE_DISABLE_MODELS_FETCH: '1' }
+    ...(localFileKey ? { TEST_LOCAL_FILE_KEY: '1' } : { OPENCODE_CONFIG_CONTENT: configContent! }),
+    ...(rotateLocalFileKey ? { TEST_ROTATE_LOCAL_FILE_KEY: '1' } : {}),
+    OPENCODE_DISABLE_AUTOUPDATE: '1', OPENCODE_DISABLE_MODELS_FETCH: '1' }
   const children: any[] = []
   const run = async (stage: string) => {
     const child = Bun.spawn([process.execPath, import.meta.path, 'child', fixtureFile, stage], { cwd: project, env, stdout: 'pipe', stderr: 'pipe' })
@@ -163,17 +188,26 @@ if (process.argv[2] !== 'child') {
     await run('launch')
     assert.equal(requests.length, 1, 'Session creation and silent bootstrap must not infer')
     assert.equal(requests[0].kind, 'readiness'); assert.equal(mcpCalls.length, 0)
-    await run('interact') // Separate controller process; it can only rediscover original ownership.
-    assert.equal(requests.filter(row => row.kind === 'readiness').length, 1)
-    assert.equal(requests.filter(row => row.kind === 'member-tool').length, 2)
-    assert.equal(requests.filter(row => row.kind === 'member-terminal').length, 2)
-    assert.equal(mcpCalls.length, 2); assert.equal(fixtureFailures.length, 0)
+    if (rotateLocalFileKey) {
+      assert(credentialPath)
+      await writeFile(credentialPath, 'TEST-ROTATED-KEY', { mode: 0o600 })
+      await run('rotation')
+      assert.equal(requests.length, 1, 'A rotated source cannot reach native inference')
+      assert.equal(mcpCalls.length, 0)
+    } else {
+      await run('interact') // Separate controller process; it can only rediscover original ownership.
+      assert.equal(requests.filter(row => row.kind === 'readiness').length, 1)
+      assert.equal(requests.filter(row => row.kind === 'member-tool').length, 2)
+      assert.equal(requests.filter(row => row.kind === 'member-terminal').length, 2)
+      assert.equal(mcpCalls.length, 2)
+    }
+    assert.equal(fixtureFailures.length, 0)
   } catch (error) { failure = error }
   finally {
     try { await run('stop') } catch (error) { stopFailure = error }
     await server.stop(true)
     success = failure === undefined && stopFailure === undefined && fixtureFailures.length === 0
-    const stages = Object.fromEntries(await Promise.all(['launch', 'interact', 'stop'].map(async stage =>
+    const stages = Object.fromEntries(await Promise.all(['launch', 'interact', 'rotation', 'stop'].map(async stage =>
       [stage, await read(path.join(roots.root, `TEST-${stage}-result.json`)).catch(() => null)])))
     if (evidenceDirectory) await save(path.join(evidenceDirectory, 'team-native-proof.json'), { success,
       sourceHead: process.env.PR_HEAD_SHA ?? process.env.GITHUB_SHA ?? null, bunVersion: Bun.version,
@@ -217,7 +251,7 @@ if (process.argv[2] !== 'child') {
     await save(resultFile, { readiness })
     assert.equal(readiness.data.state, 'ready'); assert.equal(readiness.data.launchAllowed, true)
     const proof = readiness.data.executionProof, handshake = readiness.data.launchHandshake
-    assert(proof && handshake); assert.equal(proof.credentialMode, 'none'); assert.equal(proof.reusable, true)
+    assert(proof && handshake); assert.equal(proof.credentialMode, localFileKey ? 'api' : 'none'); assert.equal(proof.reusable, true)
     assert.equal(proof.modelId, modelId); assert.equal(handshake.sourceCapabilities.teamLaunch, true)
     assert.equal(handshake.server.runtime.capabilitySnapshotId, proof.capabilitySnapshotId)
     assert.equal(handshake.expectedBehaviorFingerprint, proof.expectedBehaviorEvidence.expectedBehaviorFingerprint)
@@ -263,6 +297,26 @@ if (process.argv[2] !== 'child') {
     console.log(JSON.stringify({ event: 'TEST-native-team-launched', nativeVersion: launch.runtime.version,
       engineVersion: owned.qualification.engineVersion, members: members.map(row => ({ sessionId: row.sessionId, pid: row.runtimePid })),
       proofHash: proof.proofHash, proofProducerRetired: true }))
+  } else if (stage === 'rotation') {
+    const launch = await read(path.join(root, 'TEST-launch-result.json'))
+    const member = fixture.members[0], sessionId = launch.launch.data.members[member.name].sessionId
+    const attempt = crypto.randomUUID()
+    const original = envelope('opencode.sendMessage', { memberName: member.name,
+      runtimeSessionId: sessionId, messageId: member.messageId, deliveryAttemptId: attempt,
+      preconditions: preconditions(launch.readiness.data.launchHandshake), text: 'TEST rotated key must be refused' })
+    const rejected = await execute(original)
+    await save(resultFile, { rejected })
+    assert.equal(rejected.ok, true, 'The original delivery owner must report its decision')
+    assert.equal(rejected.data.accepted, false, 'A rotated key must not admit a native message')
+    assert.equal(rejected.data.promptNotSubmitted, true)
+    assert(rejected.data.diagnostics.some((item: any) => item.code === 'native_input_not_submitted'))
+    const observed = await execute(envelope('opencode.observeMessageDelivery', { memberName: member.name,
+      runtimeSessionId: sessionId, messageId: member.messageId, deliveryAttemptId: attempt,
+      originalRequestId: original.requestId, runtimePromptMessageId: rejected.data.runtimePromptMessageId,
+      preconditions: preconditions(launch.readiness.data.launchHandshake) }))
+    assert.equal(observed.ok, true, 'The original refusal must remain observable')
+    assert(observed.data.diagnostics.some((item: any) => item.code === 'native_input_not_submitted'))
+    console.log(JSON.stringify({ event: 'TEST-native-team-rotation-refused' }))
   } else if (stage === 'interact') {
     const launch = await read(path.join(root, 'TEST-launch-result.json'))
     const handshake = (await call(envelope('opencode.handshake', { client, requiredCommand: 'opencode.sendMessage' }))).data
@@ -332,7 +386,10 @@ if (process.argv[2] !== 'child') {
     result = { stopped, physical, kernelRetirements }
     for (const member of physical.members) {
       assert.deepEqual(member.errors, []); assert(member.cleanup)
-      assert.equal(member.cleanup.scopeClosed, true); assert.equal(member.cleanup.processRetired, true); assert.equal(member.cleanup.descendantsRetired, true)
+      assert.equal(member.cleanup.scopeClosed, true); assert.equal(member.cleanup.processRetired, true)
+      // Windows plain execution reports best-effort descendants, not a verified empty process group.
+      // Keep that limitation visible while independently requiring each member PID to be absent.
+      assert.equal(member.cleanup.descendantsRetired, process.platform !== 'win32')
       assert.equal(member.cleanup.pid, launch.launch.data.members[member.memberId].runtimePid)
       const original = launch.kernelMembers[member.memberId]
       assert(original); assert.equal(original.pid, member.cleanup.pid)
@@ -381,12 +438,20 @@ if (process.argv[2] !== 'child') {
             }
             assert(physical); assert.equal(physical.state, 'stopped'); assert.equal(physical.ownerRetired, true)
             assert.equal(physical.members.length, 1)
+            const probeKernelRetirements = []
             for (const member of physical.members) {
               assert.deepEqual(member.errors, []); assert(member.cleanup)
               assert.equal(member.cleanup.scopeClosed, true); assert.equal(member.cleanup.processRetired, true)
-              assert.equal(member.cleanup.descendantsRetired, true)
+              assert.equal(member.cleanup.descendantsRetired, process.platform !== 'win32')
+              if (process.platform === 'win32') {
+                const pid = member.cleanup.pid
+                assert(typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0, 'Probe original PID is required')
+                const current = await readKernelProcess(pid)
+                assert.equal(current, null, 'Probe original PID is not proven absent')
+                probeKernelRetirements.push({ pid, observation: 'absent' })
+              }
             }
-            probeCleanup.push({ sourceKey: name, binding: record.binding, producerRetired: record.retired, physical })
+            probeCleanup.push({ sourceKey: name, binding: record.binding, producerRetired: record.retired, physical, probeKernelRetirements })
           } catch (error) { probeCleanupFailures.push(`${name}: ${String(error)}`) }
         }
       } catch (error) { probeCleanupFailures.push(String(error)) }

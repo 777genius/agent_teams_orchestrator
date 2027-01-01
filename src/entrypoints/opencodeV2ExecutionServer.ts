@@ -9,10 +9,11 @@ import { hashOpenCodeFile } from '../services/opencode/compatibility/OpenCodeNat
 import { assertOpenCodeV2Launchable, isOpenCodeV2Identity } from '../services/opencode/compatibility/OpenCodeV2Registry.js'
 import { executionAssert, executionHash, executionRecord, openCodeV2RunInitializationMs } from '../services/opencode/execution/OpenCodeV2ExecutionContracts.js'
 import { assertExecutionProfile, executionProfileGuards, validateExecutionGraph, validateExecutionNative, validateExecutionProfile,
-  type ExecutionGraphProgress, type OwnedNativeProfile, type ValidatedExecutionNative } from '../services/opencode/host/OpenCodeV2ExecutionBinding.js'
+  type ExecutionGraphProgress, type OwnedNativeProfile, type SelectedExecutionProfile, type ValidatedExecutionNative } from '../services/opencode/host/OpenCodeV2ExecutionBinding.js'
 import { boundOpenCodeRead } from '../services/opencode/transport/OpenCodeBoundedFetch.js'
 import { openCodeV2ExecutionCloseAckReserveMs, runOpenCodeV2ExecutionCloseSequence } from '../services/opencode/execution/OpenCodeV2ExecutionClose.js'
 import { importOpenCodeV2SelectedOAuth } from '../services/opencode/host/OpenCodeV2ExecutionOAuth.js'
+import { installOpenCodeV2PrivateProviderFetch } from '../services/opencode/host/OpenCodeV2PrivateProviderFetch.js'
 import type { CurrentServerOptions as CurrentOptions, FloorServerOptions as FloorOptions } from '../services/opencode/compatibility/OpenCodeV2WireTypes.js'
 
 // Dedicated IPC child of the owner on every platform. The execution DB/profile are
@@ -132,6 +133,10 @@ async function start(input: Record<string, unknown>): Promise<void> {
   enterStartupStage('graph-validation')
   const graph = await validateExecutionGraph(openCodeV2EngineVersion(native), native.graph, value => { graphProgress = value }, controller.signal)
   controller.signal.throwIfAborted()
+  if (!('purpose' in profile.selection) && profile.privateAuth) {
+    await installOpenCodeV2PrivateProviderFetch(profile as SelectedExecutionProfile, controller.signal)
+    controller.signal.throwIfAborted()
+  }
   const options = {
     hostname: '127.0.0.1', port: 0, password: input.password,
     app: { name: 'agent-teams-execution', version: openCodeV2EngineVersion(native) },

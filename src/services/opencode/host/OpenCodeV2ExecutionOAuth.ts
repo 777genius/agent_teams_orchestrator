@@ -3,6 +3,8 @@ import { createHash } from 'node:crypto'
 import filesystem, { lstat, readFile } from 'node:fs/promises'
 import { pathToFileURL } from 'node:url'
 import { hashOpenCodeFile } from '../compatibility/OpenCodeNativeIdentity.js'
+import { fingerprintOpenCodePrivateAuthFile } from '../OpenCodePrivateAuthFileFingerprint.js'
+import { deriveOpenCodePrivateAuthFingerprint } from '../OpenCodePrivateAuthFingerprint.js'
 import { executionAssert, executionHash, executionRecord } from '../execution/OpenCodeV2ExecutionContracts.js'
 import type { ExecutionGraph, OwnedNativeProfile } from './OpenCodeV2ExecutionBinding.js'
 
@@ -14,7 +16,8 @@ export async function readOpenCodeV2SelectedAuth(profile: OwnedNativeProfile,
   deadline = Date.now() + 15_000, signal?: AbortSignal) {
   executionAssert(!('purpose' in profile.selection), 'execution_selected_auth_required')
   const providerId = profile.selection.model.providerID
-  const file = path.join(profile.root, 'data/opencode/auth.json'), fingerprint = profile.authSha256
+  executionAssert(!(profile.authSha256 && profile.privateAuth), 'execution_selected_auth_unbound')
+  const file = path.join(profile.root, 'data/opencode/auth.json'), fingerprint = profile.privateAuth?.fingerprint ?? profile.authSha256
   executionAssert(typeof fingerprint === 'string' && /^[a-f0-9]{64}$/.test(fingerprint), 'execution_selected_auth_unbound')
   const check = async () => {
     signal?.throwIfAborted()
@@ -23,11 +26,15 @@ export async function readOpenCodeV2SelectedAuth(profile: OwnedNativeProfile,
     executionAssert(stat.isFile() && !stat.isSymbolicLink() && stat.nlink === 1 &&
       (process.platform === 'win32' || stat.uid === process.getuid?.()) &&
       (process.platform === 'win32' || (stat.mode & 0o077) === 0) && stat.size <= 128 * 1024 &&
-      await filesystem.realpath(file) === file && await hashOpenCodeFile(file) === fingerprint, 'execution_selected_auth_changed')
+      await filesystem.realpath(file) === file && (profile.privateAuth
+        ? await fingerprintOpenCodePrivateAuthFile(file, profile.privateAuth.kdf, signal)
+        : await hashOpenCodeFile(file)) === fingerprint, 'execution_selected_auth_changed')
   }
   await check()
   const bytes = await readFile(file)
-  executionAssert(createHash('sha256').update(bytes).digest('hex') === fingerprint, 'execution_selected_auth_changed')
+  executionAssert((profile.privateAuth
+    ? await deriveOpenCodePrivateAuthFingerprint(bytes, profile.privateAuth.kdf)
+    : createHash('sha256').update(bytes).digest('hex')) === fingerprint, 'execution_selected_auth_changed')
   let store: Record<string, unknown>
   try { store = executionRecord(JSON.parse(bytes.toString('utf8'))) }
   catch { throw new Error('execution_selected_auth_unsupported') }
@@ -57,8 +64,13 @@ export async function readOpenCodeV2SelectedAuth(profile: OwnedNativeProfile,
  * Existing native values are never overwritten. Refreshed values need explicit recovery. */
 export async function importOpenCodeV2SelectedOAuth(profile: OwnedNativeProfile, graph: ExecutionGraph,
   modulePath: string, effect: typeof import('effect'), signal?: AbortSignal): Promise<void> {
-  if ('purpose' in profile.selection || profile.authSha256 === undefined) return
+  if ('purpose' in profile.selection || profile.authSha256 === undefined && profile.privateAuth === undefined) return
   if (process.platform === 'win32') {
+    if (profile.privateAuth) {
+      const selected = await readOpenCodeV2SelectedAuth(profile, Date.now() + 15_000, signal)
+      executionAssert(selected.credential.type === 'api', 'execution_selected_oauth_windows_unqualified')
+      return
+    }
     // SHA-only native metadata cannot authorize the POSIX-only migration.
     // Classify the bound store without returning or persisting credential bytes.
     const file = path.join(profile.root, 'data/opencode/auth.json')

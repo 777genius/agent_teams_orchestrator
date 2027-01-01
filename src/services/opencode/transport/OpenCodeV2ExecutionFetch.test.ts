@@ -26,6 +26,72 @@ test('historical V2 wire identification does not re-admit retired engines', () =
 // while real transport behavior runs only with an admitted engine.
 const qualifiedTest = openCodeV2LaunchRefusal('2.1.4') === null ? test : test.skip
 
+qualifiedTest('a source change while the prompt body is read is refused before native invocation', async () => {
+  const endpoint = 'http://127.0.0.1:1', events: string[] = []
+  let current = true, calls = 0
+  const wire = new OpenCodeV2ExecutionFetch(endpoint, '2.1.4', '/TEST', 'TEST-password', {
+    deadline: Date.now() + 5000,
+    beforePromptSubmission: async signal => {
+      events.push('guard')
+      signal.throwIfAborted()
+      if (!current) throw new Error('TEST-sensitive-source-detail')
+    },
+  }, async () => { calls++; events.push('native'); return Response.json({ id: 'msg_one' }) })
+  const prompt = () => wire.fetch(`${endpoint}/api/session/ses_original/prompt`, { method: 'POST',
+    body: JSON.stringify({ id: 'msg_one', text: 'one input', delivery: 'queue', resume: true }) })
+  try {
+    const pending = prompt()
+    current = false // Body validation has started, but has not finished awaiting its read.
+    const refusal = await pending.catch(error => error)
+    expect(executionWasNotSubmitted(refusal)).toBe(true)
+    expect(refusal).toMatchObject({ disposition: 'not_submitted' })
+    expect(String(refusal)).not.toContain('TEST-sensitive-source-detail')
+    expect(events).toEqual(['guard'])
+    expect(calls).toBe(0)
+    current = true
+    await prompt()
+    expect(events).toEqual(['guard', 'guard', 'native'])
+    expect(calls).toBe(1)
+  } finally { await wire.dispose() }
+})
+
+qualifiedTest('cancellation during the source fence never invokes native transport later', async () => {
+  const endpoint = 'http://127.0.0.1:1', abort = new AbortController()
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+  let calls = 0
+  const wire = new OpenCodeV2ExecutionFetch(endpoint, '2.1.4', '/TEST', 'TEST-password', {
+    deadline: Date.now() + 5000, signal: abort.signal,
+    beforePromptSubmission: async () => { entered.resolve(); await release.promise },
+  }, async () => { calls++; return Response.json({}) })
+  try {
+    const pending = wire.fetch(`${endpoint}/api/session/ses_original/prompt`, { method: 'POST',
+      body: JSON.stringify({ id: 'msg_one', text: 'one input', delivery: 'queue', resume: true }) })
+    await entered.promise
+    abort.abort()
+    const refusal = await pending.catch(error => error)
+    expect(executionWasNotSubmitted(refusal)).toBe(true)
+    expect(calls).toBe(0)
+    release.resolve()
+  } finally { release.resolve(); await wire.dispose() }
+  expect(calls).toBe(0)
+})
+
+qualifiedTest('the prompt fence does not block read-only native operations', async () => {
+  const endpoint = 'http://127.0.0.1:1'
+  let guards = 0, calls = 0
+  const wire = new OpenCodeV2ExecutionFetch(endpoint, '2.1.4', '/TEST', 'TEST-password', {
+    deadline: Date.now() + 5000, beforePromptSubmission: async () => { guards++; throw new Error('TEST-revoked') },
+  }, async () => { calls++; return Response.json({}) })
+  try {
+    await wire.fetch(`${endpoint}/api/info`)
+    expect({ guards, calls }).toEqual({ guards: 0, calls: 1 })
+    const refusal = await wire.fetch(`${endpoint}/api/session/ses_original/prompt`, { method: 'POST',
+      body: JSON.stringify({ id: 'msg_one', text: 'one input', delivery: 'queue', resume: true }) }).catch(error => error)
+    expect(executionWasNotSubmitted(refusal)).toBe(true)
+    expect({ guards, calls }).toEqual({ guards: 1, calls: 1 })
+  } finally { await wire.dispose() }
+})
+
 // These fail if loss triggers a replay, deadlines stop at headers, cleanup does
 // not cancel real response bodies, or a truncated SSE/foreign location is used.
 qualifiedTest('response loss retains one admission, original readback and actual socket cancellation', async () => {

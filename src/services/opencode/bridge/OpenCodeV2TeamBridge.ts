@@ -572,7 +572,7 @@ async function executeV2(envelope: BridgeEnvelope, pin: string | null, bridge: O
       return respond(envelope, started, {
         observed: result.turn !== null && result.turn.state !== 'unknown', sessionId: result.admission.authority.sessionID,
         memberName: result.admission.authority.memberId, runtimePromptMessageId: result.admission.identity.nativeInputID,
-        responseObservation: recorded.responseObservation, diagnostics: [],
+        responseObservation: recorded.responseObservation, diagnostics: recorded.diagnostics,
       }, pin)
     }
     if (result.kind === 'permissions') {

@@ -7,7 +7,7 @@ import { raceOpenCodeAbortSignal } from './OpenCodeRuntimeDeadline.js'
 import { openCodeClientFactory } from './OpenCodeClientFactory.js'
 import { OPEN_CODE_APP_MCP_SERVER_NAME, openCodeMcpManager } from './OpenCodeMcpManager.js'
 import { parseOpenCodeProviderScopedModelRef } from './OpenCodeModelRef.js'
-import { buildManagedConfigFingerprint, collectProjectBehaviorMetadata, resolveOpenCodeProfileScope, openCodeProfileManager, PROJECT_BEHAVIOR_FILES, PROJECT_BEHAVIOR_DIRS } from './OpenCodeProfileManager.js'
+import { assertOpenCodePreparedProfileScope, buildManagedConfigFingerprint, collectProjectBehaviorMetadata, resolveOpenCodeProfileScope, readOpenCodeSelectedLocalCredential, openCodeProfileManager, PROJECT_BEHAVIOR_FILES, PROJECT_BEHAVIOR_DIRS } from './OpenCodeProfileManager.js'
 import {
   buildOpenCodeExpectedBehaviorEvidence,
   validateOpenCodeExpectedBehaviorEvidence,
@@ -154,6 +154,17 @@ export async function refreshSelectedProfileAuthority(input: {
       }
       const expected = JSON.parse(JSON.stringify(profile.managedConfig)
         .replace(/\{env:([^}]+)\}/g, (_match, name: string) => profile.env[name] || '')) as Record<string, unknown>
+      let localCredential: Awaited<ReturnType<typeof readOpenCodeSelectedLocalCredential>> = null
+      const providers = expected.provider
+      const provider = object(providers) ? providers[selected.providerId] : undefined
+      const options = object(provider) ? provider.options : undefined
+      if (object(options) && typeof options.apiKey === 'string' && /^\{file:[^}]*\}$/.test(options.apiKey)) {
+        localCredential = await readOpenCodeSelectedLocalCredential(profile.profileScope, profile.canonicalProjectPath, options.apiKey)
+        if (localCredential) {
+          await assertOpenCodePreparedProfileScope(profile)
+          options.apiKey = localCredential.key
+        }
+      }
       const expectedProvider = buildOpenCodeLaunchProviderContract(expected, selected.providerId)
       const expectedSelected = selectedConfig(expected)
       const expectedPolicies = buildExpectedOpenCodeAgentPolicies(expected, profile.env.XDG_DATA_HOME)
@@ -208,6 +219,7 @@ export async function refreshSelectedProfileAuthority(input: {
       try { assertOpenCodeEffectiveAgentPolicies(expectedPolicies, liveAgents) }
       catch { if (!changed.includes('agent')) changed.push('agent') }
       if (changed.length) return reject({ check: 'selected_config_match', fields: changed })
+      if (localCredential) await assertOpenCodePreparedProfileScope(profile)
       const readRotation = () => completedProbe
         ? read('profile_scope', () => openCodeProfileManager.readCompletedReadinessOAuthRotation(
           { ...input.host, profile }, selected.raw, scope, completedProbe))
@@ -239,6 +251,7 @@ export async function refreshSelectedProfileAuthority(input: {
         // keeps OAuth proofs non-reusable; no host/scope identity is replaced.
         ...(rotation ? { readCredential: async () => rotation.predecessor } : {}),
       }), input.phaseContext?.signal)
+      if (localCredential) await assertOpenCodePreparedProfileScope(profile)
       if (rotation && !isDeepStrictEqual(await readRotation(), rotation)) return reject({ check: 'selected_auth_identity_match' })
       input.phaseContext?.throwIfExpired()
       if (input.selectedModel !== selectedModel || input.host.baseUrl !== baseUrl

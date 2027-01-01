@@ -22,7 +22,8 @@ export async function attachOpenCodeV2SelectedKey(profile: OwnedNativeProfile, p
   const providerId = selectedModel.providerID
   // Missing selected auth requires either the sealed explicit loopback route or
   // the native public/free route. Absence alone never grants admission.
-  if (profile.authSha256 === undefined) {
+  executionAssert(!(profile.authSha256 && profile.privateAuth), 'execution_selected_auth_unbound')
+  if (profile.authSha256 === undefined && profile.privateAuth === undefined) {
     executionAssert(typeof port.models === 'function', 'execution_selected_auth_anonymous_unproven')
     const localRoute = readOpenCodeV2AuthlessLocalRoute(profile)
     const scoped = (value: unknown) => {
