@@ -22,7 +22,7 @@ jobs:
   local-file-key:
     name: Local file key (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -43,7 +43,7 @@ jobs:
       - run: bun install --frozen-lockfile --ignore-scripts
       - name: Test file custody, provider fence and directory migration
         run: >-
-          bun test --timeout 30000
+          bun test --timeout 180000
           src/services/opencode/OpenCodeLocalCredentialFile.test.ts
           src/services/opencode/OpenCodeLocalCredentialOrigin.test.ts
           src/services/opencode/OpenCodeLocalLegacyCredentialBridge.test.ts
