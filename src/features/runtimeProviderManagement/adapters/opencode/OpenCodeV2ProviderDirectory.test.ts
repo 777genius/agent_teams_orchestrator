@@ -76,11 +76,12 @@ test('catalog models grant no connected or authless status; only completed recei
     [{ id: 'opencode-go', authHint: 'api', source: 'credentials', credentialScopes: ['managed'] }])
   const { entries, modelIdsByProviderId } = buildOpenCodeV2ProviderDirectoryEntries(snapshot)
   expect(entries.find(row => row.providerId === 'opencode-go')).toMatchObject({ state: 'connected', ownership: ['managed'], modelCount: null,
-    actions: [{ id: 'use', enabled: true }] })
+    actions: [{ id: 'use', enabled: true }, { id: 'forget', enabled: true, ownershipScope: 'managed' }] })
   expect(entries.find(row => row.providerId === 'deepseek')).toMatchObject({ state: 'available', ownership: [],
     metadata: { configuredAuthless: false, hasKnownModels: true } })
   expect(modelIdsByProviderId.deepseek).toEqual(['deepseek/reasoner'])
-  expect(entries.flatMap(row => row.actions).some(action => ['set-default', 'disconnect', 'forget'].includes(action.id))).toBe(false)
+  expect(entries.flatMap(row => row.actions).some(action => ['set-default', 'disconnect'].includes(action.id))).toBe(false)
+  expect(entries.flatMap(row => row.actions).filter(action => action.id === 'forget')).toHaveLength(1)
 })
 
 for (const anonymousModelCount of [0, 1]) {
@@ -94,7 +95,7 @@ for (const anonymousModelCount of [0, 1]) {
       [{ id: 'opencode', authHint: 'api', source: 'credentials', credentialScopes: ['managed'] }])
     const row = buildOpenCodeV2ProviderDirectoryEntries(snapshot).entries.find(entry => entry.providerId === 'opencode')!
     expect(row).toMatchObject({ state: 'connected', setupKind: 'connected', modelCount: null,
-      metadata: { hasKnownModels: false }, actions: [{ id: 'use', enabled: true }] })
+      metadata: { hasKnownModels: false }, actions: [{ id: 'use', enabled: true }, { id: 'forget', enabled: true }] })
   })
 }
 

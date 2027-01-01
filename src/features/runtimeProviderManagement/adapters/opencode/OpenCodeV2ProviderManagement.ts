@@ -5,7 +5,7 @@ export { recordOpenCodeV2ProviderFailure } from '../../../../services/opencode/e
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, mkdtemp, realpath, rm, writeFile, lstat } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, realpath, rm, writeFile, lstat } from 'node:fs/promises'
 import type { Stats } from 'node:fs'
 import { isDeepStrictEqual } from 'node:util'
 import { importOpenCodeV2ClientModule, resolveOpenCodeV2ClientEntry } from '../../../../services/opencode/transport/OpenCodeV2ClientModule.js'
@@ -21,7 +21,7 @@ import { acquireOpenCodeV2CatalogLease, requireExecutionEndpoint, registerExecut
 import type { CatalogExecutionProfile, ValidatedExecutionNative } from '../../../../services/opencode/host/OpenCodeV2ExecutionBinding.js'
 import { executionAssert, executionHash, executionRecord, openCodeV2RunInitializationMs, type ExecutionAuthority } from '../../../../services/opencode/execution/OpenCodeV2ExecutionContracts.js'
 import { OpenCodeV2ProviderWire as ProviderWire } from '../../../../services/opencode/transport/OpenCodeV2ProviderWire.js'
-import { type OpenCodeAuthCredential, readOpenCodeAuthCredential, restoreOpenCodeAuthCredentialIfUnchanged, upsertOpenCodeApiAuthCredential } from '../../../../services/opencode/OpenCodeAuthStore.js'
+import { type OpenCodeAuthCredential, readOpenCodeAuthCredential, removeOpenCodeAuthCredential, restoreOpenCodeAuthCredentialIfUnchanged, upsertOpenCodeApiAuthCredential } from '../../../../services/opencode/OpenCodeAuthStore.js'
 import { withOpenCodeAuthCoordinationLock } from '../../../../services/opencode/OpenCodeAuthCoordinationLock.js'
 import { inspectOpenCodeV2SourceAvailability, createOpenCodeV2OwnedProfileEnvironment } from '../../../../services/opencode/bridge/OpenCodeV2LaunchPlan.js'
 import { resolveOpenCodeV2ExecutionProbe, type OpenCodeV2ProbeIntent } from '../../../../services/opencode/bridge/OpenCodeV2ExecutionProbe.js'
@@ -33,7 +33,7 @@ import { normalizeOpenCodeProjectIdentity } from '../../../../services/opencode/
 import { matchesOpenCodeV2ModelQuery, pageOpenCodeV2ProviderModels } from './OpenCodeV2ModelPagination.js'
 import type { OpenCodeExecutionProof } from '../../../../services/opencode/types.js'
 import type { BridgeEnvelope } from '../../../../services/opencode/bridge/OpenCodeBridgeProtocol.js'
-import type { ConnectProviderInput, LoadProviderModelsInput, LoadProviderSetupFormInput, TestProviderModelInput, ProviderConnection, RuntimeProviderModel, RuntimeProviderModelsView, ProviderModelTestResult, ProviderManagementResult, ProviderSetupForm } from '../../domain/types.js'
+import type { ProviderSelectionInput, ConnectProviderInput, LoadProviderModelsInput, LoadProviderSetupFormInput, TestProviderModelInput, ProviderConnection, RuntimeProviderModel, RuntimeProviderModelsView, ProviderModelTestResult, ProviderManagementResult, ProviderSetupForm } from '../../domain/types.js'
 import { OPENCODE_V2_NATIVE_KEY_OPTION_ID, openCodeV2KeyIntegration, openCodeV2ProviderConnectionsDirectory } from '../../../../services/opencode/catalog/OpenCodeV2KeyIntegrations.js'
 import { openCodeV2Delivered, type OpenCodeV2Pin } from '../../../../services/opencode/compatibility/OpenCodeV2Registry.js'
 
@@ -239,6 +239,58 @@ export function openCodeV2ConnectFailureMessage(error: unknown, retainedOriginal
   return retainedOriginal
     ? 'The original V2 provider connection or execution remains unresolved. No automatic reconnect or prompt retry is authorized.'
     : 'V2 provider connection could not be qualified. Existing credentials were preserved.'
+}
+
+/** Retire only this provider's pending connect intents; every other provider's marker stays. */
+async function retireOpenCodeV2ProviderConnectIntents(providerId: string): Promise<void> {
+  const directory = openCodeV2ProviderConnectionsDirectory()
+  let names: string[]
+  try { names = await readdir(directory) } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
+    throw error
+  }
+  for (const name of names) {
+    if (!/^[a-f0-9]{64}\.json$/.test(name)) continue
+    const file = path.join(directory, name)
+    let saved: Record<string, unknown> | undefined
+    try { saved = await readOpenCodeV2ConnectIntent(file) } catch { continue }
+    if (!saved || saved.state !== 'pending' || saved.providerId !== providerId) continue
+    await removeOpenCodeV2ConnectIntentIfUnchanged(file, saved as OpenCodeV2ConnectIntent)
+  }
+}
+
+/**
+ * Remove the provider's durable V2 credential: the app-managed OpenCode auth mirror entry and any
+ * owned native connection of the selected catalog. Pending connect intents of this provider are
+ * retired only after the credential is actually gone, so a fresh connect can verify a new key
+ * instead of refusing the old one as a credential it may not replace. Every other provider's
+ * credential and every completed receipt is preserved.
+ */
+export async function forgetOpenCodeV2ProviderCredential(input: ProviderSelectionInput): Promise<ProviderManagementResult<ProviderConnection>> {
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,255}$/.test(input.providerId)) return resultError('auth-failed', 'Provider id is invalid.')
+  try {
+    const forgotten = await catalog<ProviderConnection>(input, async owner => {
+      const provider = scopedRows(await owner.providers(), owner.authority.directory).find(row => row.id === input.providerId)
+      if (provider && typeof provider.integrationID === 'string') {
+        const integrationID = text(provider.integrationID)
+        const before = scopedIntegration(await owner.integration(integrationID), owner.authority.directory, integrationID)
+        for (const credentialID of openCodeV2ConnectionIDs(before)) await owner.remove(credentialID)
+        const after = scopedIntegration(await owner.integration(integrationID), owner.authority.directory, integrationID)
+        executionAssert(openCodeV2ConnectionIDs(after).length === 0, 'provider_rollback_unknown')
+      }
+      const mirror = { authPath: owner.authPath, providerId: input.providerId }
+      await removeOpenCodeAuthCredential(mirror)
+      executionAssert((await readOpenCodeAuthCredential(mirror)) === null, 'provider_rollback_unknown')
+      await retireOpenCodeV2ProviderConnectIntents(input.providerId)
+      return { providerId: input.providerId, displayName: provider && typeof provider.name === 'string' ? provider.name : input.providerId,
+        state: 'not-connected', ownership: [], recommended: false, modelCount: 0, defaultModelId: null,
+        authMethods: ['api'], actions: [], detail: null }
+    })
+    return { ok: true, value: forgotten }
+  } catch (error) {
+    await recordOpenCodeV2ProviderFailure('provider-credential-forget', error, false).catch(() => undefined)
+    return resultError('auth-failed', 'The V2 provider credential could not be removed. Existing credentials were preserved.')
+  }
 }
 
 export async function connectOpenCodeV2Provider(input: ConnectProviderInput): Promise<ProviderManagementResult<ProviderConnection>> {
