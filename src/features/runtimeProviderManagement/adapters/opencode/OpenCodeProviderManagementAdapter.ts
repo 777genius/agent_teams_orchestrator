@@ -1,5 +1,5 @@
 import { OpenCodeV2CatalogReadBudget, OpenCodeV2CatalogReadTimeout } from './OpenCodeV2CatalogReadBudget.js'
-import { inspectOpenCodeReadSelection, connectOpenCodeV2Provider, loadOpenCodeV2ProviderModels, testOpenCodeV2ProviderModel, loadOpenCodeV2ProviderSetupForm } from './OpenCodeV2ProviderManagement.js'
+import { inspectOpenCodeReadSelection, connectOpenCodeV2Provider, forgetOpenCodeV2ProviderCredential, loadOpenCodeV2ProviderModels, testOpenCodeV2ProviderModel, loadOpenCodeV2ProviderSetupForm } from './OpenCodeV2ProviderManagement.js'
 import { requireOpenCodeProviderRoute } from './OpenCodeProviderRoute.js'
 import { buildOpenCodeV2ProviderDirectoryEntries } from './OpenCodeV2ProviderDirectory.js'
 import { applyOpenCodeV2DefaultSelection, applyOpenCodeV2DirectoryDefaultSelection, clearOpenCodeV2ProjectDefaultModel, setOpenCodeV2DefaultModel } from './OpenCodeV2DefaultModels.js'
@@ -5671,6 +5671,14 @@ export class OpenCodeProviderManagementAdapter
     if (!providerId) {
       return providerManagementError('provider-missing', 'Provider id is invalid')
     }
+
+    let selectedV2 = false
+    try {
+      if (input.runtimeId === 'opencode') {
+        selectedV2 = requireOpenCodeProviderRoute(await inspectOpenCodeReadSelection()) === 'v2'
+      }
+    } catch { return providerManagementError('runtime-unhealthy', 'Selected OpenCode identity is unavailable') }
+    if (selectedV2) return forgetOpenCodeV2ProviderCredential({ ...input, providerId })
 
     return this.withManagedOpenCodeClient(
       input.runtimeId,

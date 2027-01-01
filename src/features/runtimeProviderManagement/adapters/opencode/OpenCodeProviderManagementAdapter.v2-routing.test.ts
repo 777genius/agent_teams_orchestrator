@@ -2,7 +2,7 @@ import { expect, mock, test } from 'bun:test'
 import { OpenCodeVersionProbeCleanupError } from '../../../../services/opencode/compatibility/OpenCodeVersionProbe.js'
 import { requireOpenCodeProviderRoute } from './OpenCodeProviderRoute.js'
 import { openCodeV2Dialect } from '../../../../services/opencode/compatibility/OpenCodeV2Registry.js'
-import type { ConnectProviderInput, LoadProviderModelsInput, LoadProviderSetupFormInput, TestProviderModelInput } from '../../domain/types.js'
+import type { ConnectProviderInput, LoadProviderModelsInput, LoadProviderSetupFormInput, ProviderSelectionInput, TestProviderModelInput } from '../../domain/types.js'
 
 // Run this module alone: replacement is a private transport boundary, never a production capability/proof hook.
 let selectedV2 = true
@@ -13,6 +13,7 @@ let lastReadSelection: unknown
 const modelSelections: unknown[] = []
 const setupCalls: LoadProviderSetupFormInput[] = [], setupSelections: unknown[] = []
 const connectCalls: ConnectProviderInput[] = [], modelCalls: LoadProviderModelsInput[] = [], testCalls: TestProviderModelInput[] = []
+const forgetCalls: ProviderSelectionInput[] = []
 const boundaryFailure = { ok: false as const, error: { code: 'runtime-unhealthy' as const, message: 'TEST owned V2 boundary reached', recoverable: true } }
 mock.module('./OpenCodeV2ProviderManagement.js', () => ({
   buildOpenCodeV2KeySetupForm: () => null,
@@ -34,6 +35,7 @@ mock.module('./OpenCodeV2ProviderManagement.js', () => ({
   loadOpenCodeV2ProviderModels: async (input: LoadProviderModelsInput, selection?: unknown) => { modelCalls.push(input); modelSelections.push(selection); return boundaryFailure },
   loadOpenCodeV2ProviderSetupForm: async (input: LoadProviderSetupFormInput, selection?: unknown) => { setupCalls.push(input); setupSelections.push(selection); return boundaryFailure },
   testOpenCodeV2ProviderModel: async (input: TestProviderModelInput) => { testCalls.push(input); return boundaryFailure },
+  forgetOpenCodeV2ProviderCredential: async (input: ProviderSelectionInput) => { forgetCalls.push(input); return boundaryFailure },
 }))
 const { OpenCodeProviderManagementAdapter } = await import('./OpenCodeProviderManagementAdapter.js')
 let legacyReads = 0
@@ -116,6 +118,20 @@ test('V1 selection still enters existing managed inventory rather than V2 key tr
   selectedV2 = false; const before = connectCalls.length
   const result = await adapter.connectWithApiKey({ runtimeId: 'opencode', providerId: 'groq', apiKey: 'TEST-key' })
   expect(result.ok).toBe(false); expect(connectCalls.length).toBe(before); expect(legacyReads).toBe(1)
+})
+
+test('forgetting a V2 credential routes to the native V2 cleanup after provider validation', async () => {
+  selectedV2 = true; const before = forgetCalls.length, legacyBefore = legacyReads
+  expect(await adapter.forgetManagedCredential({ runtimeId: 'opencode', providerId: ' GROQ ', projectPath: '/TEST/project' })).toEqual(boundaryFailure)
+  expect(forgetCalls.slice(before).map(input => [input.providerId, input.projectPath])).toEqual([['groq', '/TEST/project']])
+  expect(legacyReads).toBe(legacyBefore)
+  const invalid = await adapter.forgetManagedCredential({ runtimeId: 'opencode', providerId: '' })
+  expect(invalid.ok).toBe(false); if (!invalid.ok) expect(invalid.error.code).toBe('provider-missing')
+  expect(forgetCalls.length).toBe(before + 1)
+  selectedV2 = false
+  const legacy = await adapter.forgetManagedCredential({ runtimeId: 'opencode', providerId: 'groq' })
+  expect(legacy.ok).toBe(false); expect(legacyReads).toBe(legacyBefore + 1); expect(forgetCalls.length).toBe(before + 1)
+  selectedV2 = true
 })
 
 

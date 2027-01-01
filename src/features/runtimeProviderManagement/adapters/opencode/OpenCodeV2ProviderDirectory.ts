@@ -45,6 +45,10 @@ export function buildOpenCodeV2ProviderDirectoryEntries(inventory: OpenCodeInven
       actions.push({ id: 'use', label: 'View models', enabled: true, disabledReason: null,
         requiresSecret: false, ownershipScope: 'runtime' })
     }
+    // A connected V2 key can be removed so a failed or stale credential no
+    // longer blocks a fresh verification with another key.
+    if (isConnected) actions.push({ id: 'forget', label: 'Remove managed credential', enabled: true,
+      disabledReason: null, requiresSecret: false, ownershipScope: 'managed' })
     if (!isConnected && !plainKey) actions.push({ id: 'configure', label: 'Set up in OpenCode', enabled: false,
       disabledReason: 'This provider does not expose a supported API-key setup method. Configure it in OpenCode.',
       requiresSecret: false, ownershipScope: 'runtime' })
