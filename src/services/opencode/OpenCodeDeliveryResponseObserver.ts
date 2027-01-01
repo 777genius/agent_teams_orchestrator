@@ -36,7 +36,18 @@ export type OpenCodeDeliveryResponseObservation = {
   visibleReplyMissingRelayOfMessageId?: boolean
   latestAssistantPreview: string | null
   needsFullHistory?: boolean
+  /**
+   * The turn used a tool, then stopped before finishing. `state` still reports
+   * the tool, so a consumer that ignores this field behaves as before.
+   */
+  turnInterruption?: OpenCodeDeliveryTurnInterruption
   reason: string | null
+}
+
+export type OpenCodeDeliveryTurnInterruption = {
+  kind: 'output_limit' | 'error'
+  assistantMessageId: string
+  reason: string
 }
 
 export type ObserveOpenCodeDeliveryResponseInput = {
@@ -434,6 +445,39 @@ function assistantResponseChain(
   return responseMessages
 }
 
+/**
+ * How the last assistant message of a stopped turn cut the work short, if it did.
+ *
+ * OpenCode resumes a truncated message by itself only when it holds a tool call,
+ * and never resumes one that ended on an error.
+ */
+function readTurnInterruption(
+  lastChild: OpenCodeCanonicalMessage | undefined,
+): OpenCodeDeliveryTurnInterruption | null {
+  if (!lastChild?.id) return null
+  if (lastChild.hasError) {
+    // An abort is a decision, not a failure to recover from.
+    if (lastChild.errorName === 'MessageAbortedError') return null
+    return {
+      kind: 'error',
+      assistantMessageId: lastChild.id,
+      reason: lastChild.errorMessage ?? lastChild.errorName ?? 'assistant_message_error',
+    }
+  }
+  if (
+    lastChild.finishReason === 'length'
+    && (lastChild.completedAt ?? 0) > 0
+    && lastChild.toolCalls.length === 0
+  ) {
+    return {
+      kind: 'output_limit',
+      assistantMessageId: lastChild.id,
+      reason: 'OpenCode stopped the turn because the model reached its output limit.',
+    }
+  }
+  return null
+}
+
 function buildObservation(input: Partial<OpenCodeDeliveryResponseObservation> & {
   state: OpenCodeDeliveryResponseState
 }): OpenCodeDeliveryResponseObservation {
@@ -654,8 +698,15 @@ function classifyChildren(input: {
         normalizeToolName(tool.toolName) === 'group_chat_list' && tool.status === 'completed' && !isErroredTool(tool) &&
         (isSuccessfulGroupCatalogResult(tool.output) || (tool.output == null && isSuccessfulGroupCatalogResult(tool.outputText))))) &&
       isOpenCodeNonResponseText(child.text)
+    // A visible reply or an accepted report already answers the delivery, and
+    // group deliveries settle under their own rules.
+    const turnInterruption = best.state === 'responded_non_visible_tool'
+      && !hasAcceptedMemberWorkSyncReport && !input.groupChatId
+      ? readTurnInterruption(input.children.at(-1))
+      : null
     return {
       ...best,
+      ...(turnInterruption ? { turnInterruption } : {}),
       ...(completedNonResponse ? { reason: COMPLETED_NON_RESPONSE_REASON } : {}),
       toolCallNames: [...observedToolNames],
     }
