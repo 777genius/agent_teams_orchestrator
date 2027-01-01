@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, unlink, utimes, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, unlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { OpenCodeProfileManager, buildManagedConfigFingerprint, captureOpenCodeSelectedLocalAuthority, materializeOpenCodeSelectedScopeAuth, materializeOpenCodeV2CatalogScope, resolveOpenCodeProfileScope, resolveOpenCodeV2CatalogProfileScope } from './OpenCodeProfileManager.js'
@@ -89,20 +89,21 @@ test('a rotated app-owned key is fenced at native prompt transport', async () =>
   } finally { await rm(root, { recursive: true, force: true }) }
 }, 60000)
 
-test.each(['absolute', 'legacy', 'legacy-scope'] as const)('V2 uses the selected local provider key saved in an %s app credential file', async spelling => {
+test.each(['absolute', 'legacy', 'legacy-scope', 'nested-absolute'] as const)('V2 uses the selected local provider key saved in an %s app credential file', async spelling => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'TEST-issue1316-')))
   try {
     const home = join(root, 'home'), project = join(root, 'project')
     const directory = join(home, '.config', 'opencode', 'agent-teams-credentials')
     await mkdir(directory, { recursive: true, mode: 0o700 })
     await mkdir(project, { recursive: true })
-    const config = join(project, 'opencode.json')
+    const config = spelling === 'nested-absolute' ? join(project, '.opencode', 'opencode.json') : join(project, 'opencode.json')
+    if (spelling === 'nested-absolute') await mkdir(join(project, '.opencode'))
     const scopeHash = createHash('sha256').update(config).digest('hex').slice(0, 16)
     const filename = spelling === 'legacy-scope' ? `local-lab-${scopeHash}.key` : `local-lab-${scopeHash}-${randomUUID()}.key`
     await writeFile(join(directory, filename), 'TEST-ONLY-key', { mode: 0o600 })
     await writeFile(config, JSON.stringify({ provider: { 'local-lab': {
       npm: '@ai-sdk/openai-compatible', options: { baseURL: 'http://127.0.0.1:19131/v1',
-        apiKey: spelling === 'absolute' ? `{file:${join(directory, filename)}}`
+        apiKey: spelling === 'absolute' || spelling === 'nested-absolute' ? `{file:${join(directory, filename)}}`
           : `{file:~/.config/opencode/agent-teams-credentials/${filename}}` }, models: { model: {} },
     } } }))
     const env = { HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, '.config'),
@@ -113,6 +114,8 @@ test.each(['absolute', 'legacy', 'legacy-scope'] as const)('V2 uses the selected
       'local-lab': { type: 'api', key: 'TEST-UNRELATED-auth-key' },
     }), { mode: 0o600 })
     const scope = await resolveOpenCodeProfileScope({ projectPath: project, selectedModel: 'local-lab/model', purpose: 'launch_runtime', env })
+    await writeFile(join(env.XDG_DATA_HOME, 'opencode', 'auth.json'), '{broken-json')
+    expect(await resolveOpenCodeProfileScope({ projectPath: project, selectedModel: 'local-lab/model', purpose: 'launch_runtime', env })).toEqual(scope)
     const authPath = join(root, 'profile', 'auth.json')
     await mkdir(join(root, 'profile'))
     const materialized = await materializeOpenCodeSelectedScopeAuth(scope, project, authPath, 'model', undefined, undefined, true)
@@ -158,6 +161,69 @@ test.each(['absolute', 'legacy', 'legacy-scope'] as const)('V2 uses the selected
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test.skipIf(process.platform === 'win32')('global Desktop credential remains bound through a home alias', async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'TEST-global-alias-')))
+  try {
+    const home = join(root, 'home'), alias = join(root, 'alias'), project = join(root, 'project')
+    const configDir = join(home, '.config', 'opencode'), keys = join(configDir, 'agent-teams-credentials')
+    await mkdir(keys, { recursive: true, mode: 0o700 }); await mkdir(project); await symlink(home, alias)
+    const config = join(configDir, 'opencode.json')
+    const hash = createHash('sha256').update(config).digest('hex').slice(0, 16)
+    const key = join(keys, `local-lab-${hash}-${randomUUID()}.key`)
+    await writeFile(key, 'TEST-ONLY-key', { mode: 0o600 })
+    await writeFile(config, JSON.stringify({ provider: { 'local-lab': { npm: '@ai-sdk/openai-compatible',
+      options: { baseURL: 'http://127.0.0.1:19131/v1', apiKey: `{file:${key}}` }, models: { model: {} } } } }))
+    const env = { HOME: alias, USERPROFILE: alias, XDG_CONFIG_HOME: join(alias, '.config'),
+      XDG_DATA_HOME: join(root, 'data'), XDG_CACHE_HOME: join(root, 'cache'),
+      CLAUDE_MULTIMODEL_AGENT_TEAMS_MCP_ENTRY: join(root, 'TEST-mcp-entry.js'),
+      CLAUDE_MULTIMODEL_DATA_HOME: join(root, 'runtime-data'), CLAUDE_MULTIMODEL_CACHE_HOME: join(root, 'runtime-cache') }
+    const scope = await resolveOpenCodeProfileScope({ projectPath: project, selectedModel: 'local-lab/model', purpose: 'launch_runtime', env })
+    expect(scope.selectedAuthIdentity.startsWith('known:')).toBe(true)
+    await assertOpenCodeLocalAuthorityDescriptor(await captureOpenCodeSelectedLocalAuthority(scope, project, 'model'))
+  } finally { await rm(root, { recursive: true, force: true }) }
+}, 60000)
+
+test.skipIf(process.platform === 'win32')('project file authority rejects a config redirected outside the project', async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'TEST-redirected-project-config-')))
+  try {
+    const home = join(root, 'home'), project = join(root, 'project'), foreign = join(root, 'foreign')
+    const keys = join(home, '.config', 'opencode', 'agent-teams-credentials')
+    await mkdir(keys, { recursive: true, mode: 0o700 }); await mkdir(project); await mkdir(foreign)
+    const config = join(foreign, 'opencode.json')
+    const hash = createHash('sha256').update(config).digest('hex').slice(0, 16)
+    const key = join(keys, `local-lab-${hash}-${randomUUID()}.key`)
+    await writeFile(key, 'TEST-ONLY-key', { mode: 0o600 })
+    await writeFile(config, JSON.stringify({ provider: { 'local-lab': { npm: '@ai-sdk/openai-compatible',
+      options: { baseURL: 'http://127.0.0.1:19131/v1', apiKey: `{file:${key}}` }, models: { model: {} } } } }))
+    await symlink(config, join(project, 'opencode.json'))
+    const env = { HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, '.config'), XDG_DATA_HOME: join(root, 'data'),
+      XDG_CACHE_HOME: join(root, 'cache'), CLAUDE_MULTIMODEL_AGENT_TEAMS_MCP_ENTRY: join(root, 'TEST-mcp-entry.js'),
+      CLAUDE_MULTIMODEL_DATA_HOME: join(root, 'runtime-data'), CLAUDE_MULTIMODEL_CACHE_HOME: join(root, 'runtime-cache') }
+    await expect(resolveOpenCodeProfileScope({ projectPath: project, selectedModel: 'local-lab/model', purpose: 'launch_runtime', env })).rejects.toThrow('OpenCode selected project configuration is redirected')
+  } finally { await rm(root, { recursive: true, force: true }) }
+}, 60000)
+
+test.skipIf(process.platform !== 'win32')('global Desktop credential uses USERPROFILE when HOME differs on Windows', async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'TEST-global-split-home-')))
+  try {
+    const home = join(root, 'profile'), otherHome = join(root, 'other'), project = join(root, 'project')
+    const configDir = join(home, '.config', 'opencode'), keys = join(configDir, 'agent-teams-credentials')
+    await mkdir(keys, { recursive: true, mode: 0o700 }); await mkdir(otherHome); await mkdir(project)
+    const config = join(configDir, 'opencode.json')
+    const hash = createHash('sha256').update(config).digest('hex').slice(0, 16)
+    const key = join(keys, `local-lab-${hash}-${randomUUID()}.key`)
+    await writeFile(key, 'TEST-ONLY-key', { mode: 0o600 })
+    await writeFile(config, JSON.stringify({ provider: { 'local-lab': { npm: '@ai-sdk/openai-compatible',
+      options: { baseURL: 'http://127.0.0.1:19131/v1', apiKey: `{file:${key}}` }, models: { model: {} } } } }))
+    const env = { HOME: otherHome, USERPROFILE: home, XDG_DATA_HOME: join(root, 'data'), XDG_CACHE_HOME: join(root, 'cache'),
+      CLAUDE_MULTIMODEL_AGENT_TEAMS_MCP_ENTRY: join(root, 'TEST-mcp-entry.js'),
+      CLAUDE_MULTIMODEL_DATA_HOME: join(root, 'runtime-data'), CLAUDE_MULTIMODEL_CACHE_HOME: join(root, 'runtime-cache') }
+    const scope = await resolveOpenCodeProfileScope({ projectPath: project, selectedModel: 'local-lab/model', purpose: 'launch_runtime', env })
+    expect(scope.selectedAuthIdentity.startsWith('known:')).toBe(true)
+    await assertOpenCodeLocalAuthorityDescriptor(await captureOpenCodeSelectedLocalAuthority(scope, project, 'model'))
+  } finally { await rm(root, { recursive: true, force: true }) }
+}, 60000)
 
 test.each(['absolute', 'legacy'] as const)('V1 accepts the selected %s file key only when the native provider matches it', async spelling => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'TEST-issue1316-v1-')))
@@ -293,6 +359,8 @@ test.each(['absolute', 'legacy'] as const)('V1 catalog tracks the selected %s fi
     const before = await manager.readCatalogSelectedAuthIdentity({ projectPath: project, profileScope: scope })
     expect(before.source).toBe(scope.selectedAuthIdentity)
     expect(before.managed).toBe('absent')
+    await writeFile(join(env.XDG_DATA_HOME, 'opencode', 'auth.json'), '{broken-json')
+    expect(await manager.readCatalogSelectedAuthIdentity({ projectPath: project, profileScope: scope })).toEqual(before)
     const profile = await manager.prepareProfile(project, { profileScope: scope })
     const after = await manager.readCatalogSelectedAuthIdentity({ projectPath: project, profileScope: scope })
     expect(after.source).toBe(scope.selectedAuthIdentity)

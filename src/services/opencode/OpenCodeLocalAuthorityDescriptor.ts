@@ -26,7 +26,7 @@ async function fingerprintConfigFile(file: string, kdf: OpenCodePrivateAuthKdf):
     const resolved = await realpath(file)
     const before = await lstat(resolved, { bigint: true })
     if (!before.isFile() || before.isSymbolicLink() || before.size > 1024n * 1024n) throw unavailable()
-    const handle = await open(resolved, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+    const handle = await open(resolved, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0))
     try {
       if (statIdentity(await handle.stat({ bigint: true })) !== statIdentity(before)) throw unavailable()
       bytes = Buffer.alloc(Number(before.size))
@@ -73,19 +73,20 @@ function validate(input: OpenCodeLocalAuthorityDescriptor): void {
     || !/^known:[a-f0-9]{64}$/.test(input.selectedAuthIdentity)
     || !/^[a-f0-9]{64}$/.test(input.keyMetadataFingerprint)
     || !input.kdf || input.kdf.version !== 1 || !/^[a-f0-9]{32}$/.test(input.kdf.salt)
-    || !Array.isArray(input.sources) || input.sources.length < 1 || input.sources.length > 8
+    || !Array.isArray(input.sources) || input.sources.length < 1 || input.sources.length > 11
     || input.sources.some(source => !source || !isAbsolute(source.path)
       || source.fingerprint !== null && !/^[a-f0-9]{64}$/.test(source.fingerprint))
     || new Set(input.sources.map(source => source.path)).size !== input.sources.length
     || !input.sources.some(source => source.path === input.configPath && source.fingerprint !== null)
-    || !['opencode.json', 'opencode.jsonc'].every(name => input.sources.some(source => source.path === join(input.projectPath, name)))) throw unavailable()
+    || !['opencode.json', 'opencode.jsonc', '.opencode/opencode.json', '.opencode/opencode.jsonc']
+      .every(name => input.sources.some(source => source.path === join(input.projectPath, name)))) throw unavailable()
 }
 
 export async function captureOpenCodeLocalAuthorityDescriptor(input: Omit<OpenCodeLocalAuthorityDescriptor, 'version' | 'sources'> & {
   configPaths: readonly string[]
 }): Promise<OpenCodeLocalAuthorityDescriptor> {
   const sources: ConfigSource[] = []
-  if (!Array.isArray(input.configPaths) || input.configPaths.length > 8) throw unavailable()
+  if (!Array.isArray(input.configPaths) || input.configPaths.length > 11) throw unavailable()
   for (const file of input.configPaths) sources.push({ path: file, fingerprint: await fingerprintConfigFile(file, input.kdf) })
   const descriptor: OpenCodeLocalAuthorityDescriptor = { version: 1, home: input.home, projectPath: input.projectPath, configPath: input.configPath,
     providerId: input.providerId, reference: input.reference, kdf: input.kdf,

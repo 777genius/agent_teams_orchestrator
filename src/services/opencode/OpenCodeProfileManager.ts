@@ -758,9 +758,10 @@ async function runAfterSettled(previous: Promise<void> | undefined): Promise<voi
   }
 }
 
+const PROJECT_OPENCODE_CONFIG_FILES = ['opencode.json', 'opencode.jsonc', '.opencode/opencode.json', '.opencode/opencode.jsonc'] as const
+
 export const PROJECT_BEHAVIOR_FILES = [
-  'opencode.json',
-  'opencode.jsonc',
+  ...PROJECT_OPENCODE_CONFIG_FILES,
   'AGENTS.md',
   'CLAUDE.md',
   '.opencode/package.json',
@@ -844,7 +845,7 @@ export async function collectProjectBehaviorMetadata(
     }
 
     const content = await readFile(absolutePath, { signal })
-    const fingerprint = relativePath === 'opencode.json' || relativePath === 'opencode.jsonc'
+    const fingerprint = (PROJECT_OPENCODE_CONFIG_FILES as readonly string[]).includes(relativePath)
       ? hashString(JSON.stringify(redactConfigIdentity(
           safeParseJSONC(content.toString('utf8')),
           env,
@@ -1832,8 +1833,15 @@ function pickSafeOpenCodeRuntimeConfig(value: unknown): Record<string, unknown> 
   return safe
 }
 
-function getOpenCodeConfigImportPaths(env: NodeJS.ProcessEnv): string[] {
-  const snapshotHomePath = env.HOME?.trim() || env.USERPROFILE?.trim() || os.homedir()
+function getOpenCodeUserHome(env: NodeJS.ProcessEnv): string {
+  return (process.platform === 'win32'
+    ? env.USERPROFILE?.trim() || env.HOME?.trim()
+    : env.HOME?.trim() || env.USERPROFILE?.trim()) || os.homedir()
+}
+
+async function getOpenCodeConfigImportPaths(env: NodeJS.ProcessEnv): Promise<string[]> {
+  const home = getOpenCodeUserHome(env)
+  const snapshotHomePath = await realpath(home).catch(() => home)
   const xdgConfigHome = env.XDG_CONFIG_HOME?.trim() || path.join(snapshotHomePath, '.config')
   const candidates = Array.from(new Set([
     path.join(snapshotHomePath, '.config', 'opencode', 'opencode.json'),
@@ -1877,7 +1885,7 @@ async function readSafeOpenCodeRuntimeConfigImport(
   sources?: LocalCredentialConfigSource[],
 ): Promise<Record<string, unknown>> {
   let importedConfig: Record<string, unknown> = {}
-  const paths = getOpenCodeConfigImportPaths(env)
+  const paths = await getOpenCodeConfigImportPaths(env)
   const importedFiles = await Promise.all(
     paths.map(filePath => readSafeOpenCodeRuntimeConfigFile(filePath, signal)),
   )
@@ -1899,7 +1907,7 @@ async function readSafeOpenCodeRuntimeConfigImport(
 async function readProjectOpenCodeRuntimeConfig(projectPath: string, signal?: AbortSignal,
   sources?: LocalCredentialConfigSource[]): Promise<Record<string, unknown>> {
   let config: Record<string, unknown> = {}
-  const paths = ['opencode.json', 'opencode.jsonc'].map(name => path.join(projectPath, name))
+  const paths = PROJECT_OPENCODE_CONFIG_FILES.map(name => path.join(projectPath, name))
   const configs = await Promise.all(
     paths.map(filePath => readSafeOpenCodeRuntimeConfigFile(filePath, signal)),
   )
@@ -2653,7 +2661,7 @@ async function resolveOpenCodeProfileScopeInternal(
     await mkdir(envSnapshot.CURSOR_CONFIG_DIR!, { recursive: true, mode: 0o700 })
   }
   const env = Object.freeze(envSnapshot)
-  const snapshotHomePath = env.HOME?.trim() || env.USERPROFILE?.trim() || os.homedir()
+  const snapshotHomePath = getOpenCodeUserHome(env)
   const snapshotManagedPaths = resolveClaudeMultimodelPaths(env)
   if (catalogProviderId !== undefined && input.purpose !== 'catalog') throw new Error('OpenCode explicit provider requires catalog scope')
   const providerId = canonicalizeOpenCodeProviderId(catalogProviderId ?? input.selectedModel.split('/')[0] ?? '')
@@ -2731,9 +2739,21 @@ async function resolveOpenCodeProfileScopeInternal(
         sourceProviderKey = currentSource.key
         sourceConfigs.unshift(...currentGlobalSources)
       }
-      const configPath = selectedLocalCredentialOrigin({ sources: sourceConfigs,
+      const sourceConfigPath = selectedLocalCredentialOrigin({ sources: sourceConfigs,
         providerKey: sourceProviderKey, reference: localReference })
-      if (!configPath) throw new Error('OpenCode selected local credential source is unavailable')
+      if (!sourceConfigPath) throw new Error('OpenCode selected local credential source is unavailable')
+      const configPath = await realpath(sourceConfigPath)
+      const pathIdentity = (value: string) => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value)
+      const projectSources = PROJECT_OPENCODE_CONFIG_FILES.map(name => pathIdentity(path.join(projectPath, name)))
+      if (projectSources.includes(pathIdentity(sourceConfigPath))) {
+        const sourceInfo = await lstat(sourceConfigPath)
+        const nestedDirectory = path.dirname(sourceConfigPath)
+        const parentInfo = pathIdentity(nestedDirectory) === pathIdentity(projectPath) ? null : await lstat(nestedDirectory)
+        if (sourceInfo.isSymbolicLink() || parentInfo?.isSymbolicLink()
+          || pathIdentity(configPath) !== pathIdentity(sourceConfigPath)) {
+          throw new Error('OpenCode selected project configuration is redirected')
+        }
+      }
       // Retained profiles preserve the original effective inline configuration.
       // Bind file-backed provider sources separately so a changed file cannot be
       // hidden by that retained snapshot, including when inline values override it.
@@ -2768,7 +2788,8 @@ async function resolveOpenCodeProfileScopeInternal(
     plugin: effective.plugin ?? null,
   }, env)
   const xdgDataHome = env.XDG_DATA_HOME?.trim() || path.join(snapshotHomePath, '.local', 'share')
-  const selectedAuth = recoveryPredecessor ? { credential: recoveryPredecessor,
+  const selectedAuth = localCredentialFile ? { credential: null, identity: authCredentialIdentity(providerId, null) }
+    : recoveryPredecessor ? { credential: recoveryPredecessor,
     identity: authCredentialIdentity('xai', recoveryPredecessor) } : await readSelectedAuthFromSources({
     providerId, env, admissionProjectPath: projectPath,
     globalAuthPath: path.join(snapshotManagedPaths.data, 'opencode', 'auth.json'),
@@ -2790,6 +2811,7 @@ async function resolveOpenCodeProfileScopeInternal(
     // its first marker write changes configured_authless to null and rotates
     // config/scope identity even while the native account remains unchanged.
     && providerId !== 'cursor-acp'
+    && !localCredentialFile
     && selectedAuth.credential === null
     && !authoritySources.hasStaticCredential
     ? resolveOpenCodeAuthlessAuthorityMode({
@@ -2814,6 +2836,7 @@ async function resolveOpenCodeProfileScopeInternal(
   if (
     isStrictAuthorityPurpose(input.purpose)
     && !selectedAuthIsCredential
+    && !localCredentialFile
     && !authoritySources.hasStaticCredential
     && authlessAuthorityMode === null
     && !cursorNativeAuthorized
@@ -2960,8 +2983,8 @@ export async function captureOpenCodeSelectedLocalAuthority(scope: OpenCodeProfi
     throw new Error('OpenCode selected local authority scope is unavailable')
   }
   const local = snapshot.localCredentialFile
-  const configPaths = Array.from(new Set([...getOpenCodeConfigImportPaths(snapshot.runtimeEnv),
-    path.join(snapshot.projectPath, 'opencode.json'), path.join(snapshot.projectPath, 'opencode.jsonc')]))
+  const configPaths = Array.from(new Set([...await getOpenCodeConfigImportPaths(snapshot.runtimeEnv), local.configPath,
+    ...PROJECT_OPENCODE_CONFIG_FILES.map(name => path.join(snapshot.projectPath, name))]))
   signal?.throwIfAborted()
   const descriptor = await captureOpenCodeLocalAuthorityDescriptor({ home: local.home, projectPath: snapshot.projectPath, configPath: local.configPath,
     providerId: scope.providerId, reference: local.reference, kdf: local.kdf,
@@ -3594,7 +3617,7 @@ export class OpenCodeProfileManager {
       ...this.getSourceAuthPaths(runtimeEnv),
     ]))
     const [source, managed, preferences] = await Promise.all([
-      readSelectedAuthFromSources({
+      snapshot?.localCredentialFile ? Promise.resolve({ identity: policy.scope.selectedAuthIdentity }) : readSelectedAuthFromSources({
         providerId: policy.scope.providerId, env: runtimeEnv, admissionProjectPath: projectPath,
         sourcePaths,
         globalAuthPath: this.getGlobalAuthPath(managedPaths.data),
@@ -3918,7 +3941,7 @@ export class OpenCodeProfileManager {
     const managedAuthPath = path.join(xdgDataHome, 'opencode', 'auth.json')
     const globalAuthPath = this.getGlobalAuthPath(managedPaths.data)
     enterStep('fingerprint auth sources')
-    const sourceAuthSources = await Promise.all(
+    const sourceAuthSources = configSnapshot?.localCredentialFile ? [] : await Promise.all(
       this.getSourceAuthPaths(runtimeEnv).map(async sourceAuthPath => {
         const exists = await fileExists(sourceAuthPath)
         return {
@@ -3984,7 +4007,7 @@ export class OpenCodeProfileManager {
     if (options.abortSignal?.aborted) throwOpenCodeAbortReason(options.abortSignal)
 
     enterStep('reconcile managed auth stores')
-    const globalAuthExists = await fileExists(globalAuthPath)
+    const globalAuthExists = !configSnapshot?.localCredentialFile && await fileExists(globalAuthPath)
     const globalAuthFingerprint = globalAuthExists
       ? await readFingerprint(globalAuthPath)
       : null

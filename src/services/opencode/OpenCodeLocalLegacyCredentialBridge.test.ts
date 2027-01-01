@@ -1,10 +1,10 @@
 import { expect, test } from 'bun:test'
 import { createHash, randomUUID } from 'node:crypto'
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, link, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { captureOpenCodeLocalCredentialFile } from './OpenCodeLocalCredentialFile.js'
-import { assertOpenCodeLocalLegacyCredentialBridge, prepareOpenCodeLocalLegacyCredentialBridge } from './OpenCodeLocalLegacyCredentialBridge.js'
+import { assertOpenCodeLocalLegacyCredentialBridge, prepareOpenCodeLocalLegacyCredentialBridge, readOpenCodeLocalLegacyCredentialBridgeState } from './OpenCodeLocalLegacyCredentialBridge.js'
 
 test('bridges only the selected legacy key and refuses stale or changed private copies', async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'TEST-legacy-bridge-')))
@@ -20,7 +20,17 @@ test('bridges only the selected legacy key and refuses stale or changed private 
     const captured = await captureOpenCodeLocalCredentialFile({ home, configPath, providerId: 'local-lab', reference })
     const source = { ...captured, reference, configPath }
     const stagedFile = join(managedHome, '.config', 'opencode', 'agent-teams-credentials', name)
+    const stagedDirectory = join(managedHome, '.config', 'opencode', 'agent-teams-credentials')
+    await mkdir(stagedDirectory, { recursive: true, mode: 0o700 })
+    const interrupted = join(stagedDirectory, `.agent-teams-stage-${randomUUID()}`)
+    await writeFile(interrupted, 'TEST-partial', { mode: 0o600 })
     await prepareOpenCodeLocalLegacyCredentialBridge(managedHome, 'local-lab', source)
+    expect(await readFile(interrupted, 'utf8')).toBe('TEST-partial')
+    const published = join(stagedDirectory, `.agent-teams-stage-${randomUUID()}`)
+    await link(stagedFile, published)
+    expect(await readOpenCodeLocalLegacyCredentialBridgeState(managedHome, 'local-lab', source)).toBe('current')
+    await expect(readFile(published)).rejects.toThrow()
+    await Promise.all(Array.from({ length: 4 }, () => prepareOpenCodeLocalLegacyCredentialBridge(managedHome, 'local-lab', source)))
     await prepareOpenCodeLocalLegacyCredentialBridge(managedHome, 'local-lab', source)
     expect(await readFile(stagedFile, 'utf8')).toBe('TEST-ONLY-key')
     await writeFile(stagedFile, 'TEST-foreign', { mode: 0o600 })

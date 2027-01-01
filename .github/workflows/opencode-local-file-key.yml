@@ -6,6 +6,7 @@ on:
       - 'src/services/opencode/**'
       - 'src/entrypoints/opencode*'
       - 'src/utils/**'
+      - 'src/constants/openCodeBunVersion.ts'
       - 'scripts/opencode-v2-team-native-e2e.ts'
       - 'scripts/opencode-v2/**'
       - 'scripts/lib/**'
@@ -46,6 +47,8 @@ jobs:
           src/services/opencode/OpenCodeLocalCredentialFile.test.ts
           src/services/opencode/OpenCodeLocalCredentialOrigin.test.ts
           src/services/opencode/OpenCodeLocalLegacyCredentialBridge.test.ts
+          src/services/opencode/OpenCodeLocalAuthorityDescriptor.test.ts
+          src/services/opencode/OpenCodeLocalCredentialRegression.test.ts
           src/services/opencode/OpenCodeProfileSymlink.test.ts
           src/services/opencode/host/OpenCodeV2PrivateProviderFetch.test.ts
           scripts/lib/windows-pid-absence.test.ts

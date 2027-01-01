@@ -104,7 +104,7 @@ export async function captureOpenCodeLocalCredentialFile(input: {
         || process.platform !== 'win32' && (before.uid !== BigInt(process.getuid!()) || (before.mode & 0o077n) !== 0n)
         || beforeAcl && identity(beforeAcl) !== identity(before)) throw failure()
       if (process.platform !== 'win32') await assertOpenCodeLocalCredentialFileAcl(file)
-      const handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+      const handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0))
       try {
         const opened = await handle.stat({ bigint: true })
         if (identity(opened) !== identity(before)) throw failure()

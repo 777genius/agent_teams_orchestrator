@@ -84,7 +84,7 @@ export function snapshotOpenCodeV2PrivateProviderMetadata(profile: SelectedExecu
         const actual = lstatSync(resolved, { bigint: true }), isDirectory = kind === 'directory'
         if (!isDirectory) {
           executionAssert(actual.isFile() && !actual.isSymbolicLink() && actual.size <= 1024n * 1024n, 'execution_selected_auth_changed')
-          const fd = openSync(resolved, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+          const fd = openSync(resolved, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0))
           try {
             executionAssert(identity(fstatSync(fd, { bigint: true }), false) === identity(actual, false), 'execution_selected_auth_changed')
             const bytes = Buffer.alloc(Number(actual.size)); contents.push(bytes)

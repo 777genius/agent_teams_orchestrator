@@ -1,5 +1,6 @@
 import { constants } from 'node:fs'
-import { lstat, mkdir, open, realpath, unlink } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { link, lstat, mkdir, open, readdir, realpath, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { assertOpenCodeLocalCredentialAncestry, assertOpenCodeLocalCredentialFileAcl, captureOpenCodeLocalCredentialFile } from './OpenCodeLocalCredentialFile.js'
 
@@ -12,6 +13,39 @@ function filename(source: Source): string | null {
   const name = source.reference.slice(prefix.length, -1)
   if (!/^[a-z0-9][a-z0-9._-]{0,190}\.key$/i.test(name)) throw unavailable()
   return name
+}
+
+// A crash after link() but before unlink() leaves two names for the same
+// complete inode. Remove only bridge-owned staging names bound to that inode;
+// the normal capture below still rejects any remaining hard links or bad data.
+async function retirePublishedStagingLinks(file: string, directory: string): Promise<void> {
+  const target = await lstat(file, { bigint: true }).catch(error => {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return null
+    throw error
+  })
+  if (!target || !target.isFile() || target.isSymbolicLink() || target.nlink <= 1n) return
+  for (const name of await readdir(directory)) {
+    if (!/^\.agent-teams-stage-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(name)) continue
+    const candidate = join(directory, name)
+    const stat = await lstat(candidate, { bigint: true }).catch(() => null)
+    if (stat && stat.isFile() && !stat.isSymbolicLink() && stat.dev === target.dev && stat.ino === target.ino) {
+      await unlink(candidate).catch(error => {
+        if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error
+      })
+    }
+  }
+}
+
+async function removeOwnedStaging(file: string, identity: { dev: bigint; ino: bigint }): Promise<void> {
+  const current = await lstat(file, { bigint: true }).catch(error => {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return null
+    throw error
+  })
+  if (!current) return
+  if (!current.isFile() || current.isSymbolicLink() || current.dev !== identity.dev || current.ino !== identity.ino) throw unavailable()
+  await unlink(file).catch(error => {
+    if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error
+  })
 }
 
 /** Materialize only the selected old ~/ reference inside the private profile.
@@ -34,40 +68,47 @@ export async function prepareOpenCodeLocalLegacyCredentialBridge(home: string, p
       && (stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0)) throw unavailable()
   }
   const file = join(directory, name)
+  const staging = join(directory, `.agent-teams-stage-${randomUUID()}`)
   const initialAncestry = await assertOpenCodeLocalCredentialAncestry(directory)
-  let created: { dev: number; ino: number } | undefined
+  let staged: { dev: bigint; ino: bigint } | undefined
   try {
+    await retirePublishedStagingLinks(file, directory)
     try {
-      const handle = await open(file, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0), 0o600)
+      const handle = await open(staging, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0), 0o600)
       try {
-        const stat = await handle.stat()
-        created = { dev: stat.dev, ino: stat.ino }
+        const stat = await handle.stat({ bigint: true })
+        staged = { dev: stat.dev, ino: stat.ino }
         // On Windows creation inherits ACLs; inspect them before any secret is
         // written. A rejected new leaf remains empty and is cleaned below.
-        if (process.platform !== 'win32') await assertOpenCodeLocalCredentialFileAcl(file)
-        const currentAncestry = await assertOpenCodeLocalCredentialAncestry(directory, process.platform === 'win32' ? file : undefined)
-        const current = await lstat(file)
+        if (process.platform !== 'win32') await assertOpenCodeLocalCredentialFileAcl(staging)
+        const currentAncestry = await assertOpenCodeLocalCredentialAncestry(directory, process.platform === 'win32' ? staging : undefined)
+        const current = await lstat(staging, { bigint: true })
         if (current.isSymbolicLink() || current.dev !== stat.dev || current.ino !== stat.ino
           || currentAncestry.length !== initialAncestry.length
           || currentAncestry.some((value, index) => value !== initialAncestry[index])) throw unavailable()
         await handle.writeFile(key, 'utf8')
         await handle.sync()
       } finally { await handle.close() }
+      signal?.throwIfAborted()
+      await link(staging, file)
     } catch (error) {
       if ((error as NodeJS.ErrnoException)?.code !== 'EEXIST') throw error
     }
+    if (staged) {
+      await removeOwnedStaging(staging, staged)
+      staged = undefined
+    }
+    await retirePublishedStagingLinks(file, directory)
     signal?.throwIfAborted()
     if (await realpath(home) !== profileHome) throw unavailable()
     await assertOpenCodeLocalLegacyCredentialBridge(home, providerId, source)
   } catch (error) {
-    if (created) {
-      const current = await lstat(file).catch(() => null)
-      if (current && !current.isSymbolicLink() && current.dev === created.dev && current.ino === created.ino) {
-        await unlink(file).catch(() => undefined)
-      }
-    }
     if (signal?.aborted) signal.throwIfAborted()
     throw unavailable()
+  } finally {
+    if (staged) {
+      await removeOwnedStaging(staging, staged).catch(() => undefined)
+    }
   }
 }
 
@@ -76,12 +117,16 @@ export async function readOpenCodeLocalLegacyCredentialBridgeState(home: string,
   source: Source): Promise<'absent' | 'current'> {
   const name = filename(source)
   if (!name) return 'current'
+  const directory = join(home, '.config', 'opencode', 'agent-teams-credentials')
+  const file = join(directory, name)
   try {
-    await lstat(join(home, '.config', 'opencode', 'agent-teams-credentials', name))
+    await lstat(file)
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return 'absent'
     throw unavailable()
   }
+  await assertOpenCodeLocalCredentialAncestry(directory)
+  await retirePublishedStagingLinks(file, directory)
   await assertOpenCodeLocalLegacyCredentialBridge(home, providerId, source)
   return 'current'
 }

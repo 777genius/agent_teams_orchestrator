@@ -24,7 +24,8 @@ test('transferable local authority rejects config, newly created source and key 
       Buffer.from(JSON.stringify(['agent-teams.opencode.local-key/v1', 'local-lab', 'TEST-ONLY-key'])), kdf)}` as const
     const credential = await captureOpenCodeLocalCredentialFile({ home, configPath, providerId: 'local-lab', reference })
     const capture = () => captureOpenCodeLocalAuthorityDescriptor({ home, projectPath: project, configPath, providerId: 'local-lab', reference,
-      kdf, selectedAuthIdentity, keyMetadataFingerprint: credential.fileMetadataFingerprint, configPaths: [configPath, otherPath] })
+      kdf, selectedAuthIdentity, keyMetadataFingerprint: credential.fileMetadataFingerprint,
+      configPaths: [configPath, otherPath, join(project, '.opencode', 'opencode.json'), join(project, '.opencode', 'opencode.jsonc')] })
     const descriptor = await capture()
     expect(JSON.stringify(descriptor)).not.toContain('TEST-ONLY-key')
     expect(JSON.stringify(descriptor)).not.toContain('TEST-OTHER-SECRET')

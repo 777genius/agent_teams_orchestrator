@@ -19,7 +19,7 @@ export async function fingerprintOpenCodePrivateAuthFile(file: string, kdf: Open
       || before.size > 128n * 1024n || process.platform !== 'win32'
       && (before.uid !== BigInt(process.getuid!()) || (before.mode & 0o077n) !== 0n)
       || await realpath(file) !== file) throw failure()
-    const handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+    const handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0))
     try {
       if (identity(await handle.stat({ bigint: true })) !== identity(before)) throw failure()
       bytes = Buffer.alloc(Number(before.size))
