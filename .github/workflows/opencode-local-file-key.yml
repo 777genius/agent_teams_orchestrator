@@ -3,11 +3,14 @@ name: OpenCode local file-key compatibility
 on:
   pull_request:
     paths:
-      - 'src/services/opencode/OpenCodeLocal*'
-      - 'src/services/opencode/OpenCodeProfile*'
-      - 'src/services/opencode/host/OpenCodeV2Private*'
+      - 'src/services/opencode/**'
+      - 'src/entrypoints/opencode*'
+      - 'src/utils/**'
       - 'scripts/opencode-v2-team-native-e2e.ts'
-      - 'scripts/lib/windows-pid-absence*'
+      - 'scripts/opencode-v2/**'
+      - 'scripts/lib/**'
+      - 'package.json'
+      - 'bun.lock'
       - '.github/workflows/opencode-local-file-key.yml'
   workflow_dispatch:
 
